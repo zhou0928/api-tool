@@ -1,6 +1,6 @@
 # 接口调试 · api-tool
 
-一个跑在本机的轻量接口调试工具——单文件前端 + 本地反代，浏览器和桌面双形态，7MB，无云、无账号、数据不出本机。
+一个跑在本机的轻量接口调试工具：单文件前端 + 本地反代，支持浏览器和桌面。无需注册，不上传工作区；只有你发出的接口请求会发送至配置的目标。
 
 ![浅色主题](docs/screenshot-light.png)
 
@@ -59,56 +59,69 @@
 
 ## 快速开始
 
-### 浏览器版
+### 下载桌面版
+
+从 [GitHub Releases](https://github.com/zhou0928/api-tool/releases/latest) 下载对应平台的安装包，不需要另外安装 Node 或 Rust：
+
+- **macOS（Apple Silicon）**：下载 `.dmg`，打开后将「接口调试」拖到「应用程序」；也可以下载 `.zip` 解压使用。
+- **Windows（x64）**：下载并运行 `-setup.exe`。不要从第三方镜像下载或为了运行而关闭系统安全检查。
+- 其他平台或架构可以用浏览器版。
+
+### 浏览器版（从源码运行）
 
 ```bash
+git clone https://github.com/zhou0928/api-tool.git
+cd api-tool
 node server.mjs          # → http://127.0.0.1:8799
 ```
 
-零依赖，Node 18+。
+需要 Node.js 22 或更新的 LTS 版本，无需安装 npm 依赖。启动后打开 `http://127.0.0.1:8799`。例如调试本机上另一个服务时，把它的完整 URL 填入地址栏，选择 HTTP 方法并点击「发送」。
 
-### 桌面版（Tauri）
+### 桌面版开发（Tauri）
 
 ```bash
 cd desktop
-npm install
+npm ci
 npm run dev              # 开发模式
 npm run deploy           # 构建 + 安装到 /Applications + 重启
 ```
 
 产物：`desktop/src-tauri/target/release/bundle/macos/接口调试.app`
 
-需要 Rust 工具链。窗口使用 macOS 原生毛玻璃材质。
+需要 Rust 工具链和 [Tauri 各平台构建依赖](https://v2.tauri.app/start/prerequisites/)。`npm run deploy` 只适用于 macOS。
 
 ## 数据
 
 | 版本 | 位置 |
 |---|---|
 | 浏览器版 | `./data.json` |
-| 桌面版 | `~/Library/Application Support/local.api-tool/data.json` |
+| macOS 桌面版 | `~/Library/Application Support/local.api-tool/data.json` |
+| Windows 桌面版 | `%APPDATA%\local.api-tool\data.json` |
 
-- 写入采用 tmp + rename 原子操作，崩溃不会损坏文件
-- 首次启动以 `data.example.json` 播种，不含任何凭证
-- `data.json` 已在 `.gitignore` 中（内含登录 token，不要提交）
+- 保存使用临时文件加替换；读取失败时暂停自动保存，不会用空状态覆盖原文件。升级前如需备份，请退出应用后复制 `data.json`。
+- 桌面版首次启动以 `data.example.json` 播种，不含任何凭证。开发模式若与 Node 版共用仓库中的 `data.json`，请勿同时编辑；浏览器多标签也以最后一次保存为准。
+- `data.json` 是明文本地文件，可能含登录 token；已在 `.gitignore` 中，不要提交或公开分享。
 
 **注意**：导出的集合 JSON 和环境变量可能含 token，分享前自行脱敏。
 
 ## 安全边界
 
-- 本地 API 只接受 `127.0.0.1` / `localhost` 的 `Host` 与 `Origin`，防止浏览器中的恶意网页把本机当作内网跳板
+- 服务仅监听 `127.0.0.1`，校验本机监听端口及请求来源。不要将它转发到公网、局域网或多人共享环境。
+- Node 只提供应用页面，不把项目目录或数据文件当作静态资源。导入集合时校验请求结构；运行他人集合前仍须检查目标地址和请求方法。
 - 反代不做任何内容落盘，请求与响应只在内存中中转
 - 请求头过滤 `Host` / `Origin` / `Referer` / `User-Agent` 等由本机决定的字段
 
 ## 自检
 
 ```bash
-node server.mjs --selftest                      # 浏览器版：代理往返、超时取消、来源校验等
-cd desktop/src-tauri && cargo test              # 桌面版：来源校验、耗时统计
+node --test                                      # 保存、导入、代理超时/取消等回归
+node server.mjs --selftest                        # 代理往返、来源校验和批量中断
+cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
 ```
 
 覆盖：状态读写、代理往返、非法请求头拦截、超时中断、主动取消、重定向落点、来源校验、批量并发与整批中断。
 
-桌面版单测覆盖两处易错逻辑：来源校验（SSRF 边界，含 `127.0.0.1.evil.com` 这类绕过）、耗时统计（P95 索引越界）。
+桌面版测试还覆盖损坏数据保护和收到响应头后的取消。PR 会在 CI 运行浏览器版和 macOS / Windows 桌面端测试。
 
 ## 结构
 
@@ -127,14 +140,11 @@ desktop/
 
 ## 常见问题
 
-**macOS 首次打开提示「已损坏，无法打开」**
-开源应用未做 Apple 公证，Gatekeeper 会拦截。不是文件损坏，解除方法任选其一：
+**macOS 首次打开提示无法验证开发者**
+当前公开安装包未做 Apple 公证。请先确认文件来自本仓库的 GitHub Releases；若系统提供「隐私与安全性 → 仍要打开」，可选择仅对此应用放行。否则用浏览器版，不要关闭系统安全检查。
 
-```bash
-sudo xattr -dr com.apple.quarantine "/Applications/接口调试.app"
-```
-
-或右键应用 → 打开 → 仍要打开；或系统设置 → 隐私与安全性 → 仍要打开。
+**发布维护**
+安装包版本以 `desktop/src-tauri/tauri.conf.json` 为准；推送对应的 `v<版本>` 标签后，工作流会检出该标签、校验版本并构建安装包。手动重跑也必须指定已存在的同版本标签。
 
 ## License
 

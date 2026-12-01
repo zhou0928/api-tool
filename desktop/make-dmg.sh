@@ -4,8 +4,10 @@
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 APP="$DIR/src-tauri/target/release/bundle/macos/接口调试.app"
-VERSION="${1:-1.0.0}"
-OUT="$DIR/src-tauri/target/release/bundle/dmg/api-tool-${VERSION}-aarch64.dmg"
+VERSION="$(node -p 'require(process.argv[1]).version' "$DIR/src-tauri/tauri.conf.json")"
+ARCH="$(uname -m)"
+[ "$ARCH" != arm64 ] || ARCH=aarch64
+OUT="$DIR/src-tauri/target/release/bundle/dmg/api-tool-${VERSION}-${ARCH}.dmg"
 VENV="$DIR/ds-venv"
 
 [ -d "$APP" ] || { echo "先构建 .app：cd desktop && npx tauri build" >&2; exit 1; }

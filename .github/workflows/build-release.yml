@@ -5,9 +5,8 @@ on:
   workflow_dispatch:        # 手动触发（如给已有 release 补 Windows 包）
     inputs:
       tag:
-        description: '目标 Release tag（默认 v1.0.0）'
-        required: false
-        default: 'v1.0.0'
+        description: '要重新打包的现有 tag，如 v1.0.2'
+        required: true
 
 permissions:
   contents: write           # GITHUB_TOKEN 需要写 Release；仓库默认 read，这里显式提升
@@ -21,14 +20,27 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
+      - name: 校验标签、版本和签出提交
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: node scripts/check-release.mjs
+
       - uses: dtolnay/rust-toolchain@stable
+
+      - name: 运行前端、代理和桌面自检
+        run: |
+          node --test
+          node server.mjs --selftest
+          cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
 
       - name: 安装依赖
         run: cd desktop && npm ci
