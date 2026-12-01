@@ -3,7 +3,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
+    http::{header, StatusCode},
     middleware::{self},
     response::{Html, IntoResponse},
     routing::{get, post},
@@ -12,7 +13,7 @@ use axum::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
@@ -26,6 +27,7 @@ const SKIP: [&str; 7] = ["host", "content-length", "connection", "accept-encodin
 struct AppState {
     cancels: Mutex<HashMap<String, CancellationToken>>,
     data_path: PathBuf,
+    state_write: Mutex<()>,
 }
 
 fn client() -> &'static reqwest::Client {
@@ -34,13 +36,10 @@ fn client() -> &'static reqwest::Client {
 }
 
 // 只允许本机访问：防浏览器里恶意网页把本机当内网跳板
-fn local_authority(s: &str) -> bool {
-    let a = s.split("://").last().unwrap_or(s);
-    if a.starts_with("[::1]") {
-        return true;
-    }
-    let host = a.split([':', '/', '?']).next().unwrap_or("");
-    matches!(host, "127.0.0.1" | "localhost")
+fn local_authority(host: &str, port: u16) -> bool {
+    ["127.0.0.1", "localhost"].iter().any(|local|
+        if port == 80 { host == *local } else { host == format!("{local}:{port}") }
+    )
 }
 
 /// 耗时统计：返回 (avg, min, p95, max)；空样本全为 0
@@ -54,14 +53,20 @@ fn stats(mut ms: Vec<u64>) -> (u64, u64, u64, u64) {
     (avg, ms[0], ms[idx], ms[ms.len() - 1])
 }
 
-async fn local_guard(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let host_ok = req.headers().get("host").and_then(|v| v.to_str().ok()).map(local_authority).unwrap_or(false);
-    let origin_ok = req.headers().get("origin").and_then(|v| v.to_str().ok()).map(local_authority).unwrap_or(true);
-    if host_ok && origin_ok {
+async fn local_guard(State(port): State<u16>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let host = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+    let origin_ok = req.headers().get(header::ORIGIN)
+        .is_none_or(|origin| origin.as_bytes() == format!("http://{host}").as_bytes());
+    let mut response = if local_authority(&host, port) && origin_ok {
         next.run(req).await
     } else {
-        Json(json!({"error": "非法来源，仅允许本机访问"})).into_response()
-    }
+        (StatusCode::FORBIDDEN, Json(json!({"error": "非法来源，仅允许同源访问"}))).into_response()
+    };
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    headers.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    response
 }
 
 fn default_state() -> Value {
@@ -72,43 +77,63 @@ async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
-async fn state_get(State(st): State<Arc<AppState>>) -> Json<Value> {
-    let mut v = default_state();
-    if let Ok(s) = std::fs::read_to_string(&st.data_path) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(&s) {
-            if let Some(obj) = parsed.as_object() {
-                for (k, val) in obj {
-                    v[k.as_str()] = val.clone();
-                }
+async fn read_state(path: &Path) -> Result<Value, ()> {
+    let mut state = default_state();
+    match tokio::fs::read_to_string(path).await {
+        Ok(content) => {
+            let saved: Value = serde_json::from_str(&content).map_err(|_| ())?;
+            for (key, value) in saved.as_object().ok_or(())? {
+                state[key] = value.clone();
+            }
+            if !state["collections"].is_array() || !state["history"].is_array() {
+                return Err(());
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(_) => return Err(()),
     }
-    Json(v)
+    Ok(state)
 }
 
-async fn state_post(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
+type StateError = (StatusCode, Json<Value>);
+
+fn state_error() -> StateError {
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "无法读写本地数据，请检查数据文件和权限"})))
+}
+
+async fn state_get(State(st): State<Arc<AppState>>) -> Result<Json<Value>, StateError> {
+    read_state(&st.data_path).await.map(Json).map_err(|_| state_error())
+}
+
+async fn state_post(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Result<Json<Value>, StateError> {
     let mut next = default_state();
     for k in ["env", "envs", "envActive", "draft", "collections", "history"] {
         if let Some(val) = body.get(k) {
             next[k] = val.clone();
         }
     }
-    if let Some(h) = next["history"].as_array_mut() {
-        h.truncate(200);
+    if !body.is_object() || !next["collections"].is_array() || !next["history"].is_array() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "状态数据格式不正确"}))));
     }
+    next["history"].as_array_mut().unwrap().truncate(200);
     next["savedAt"] = json!(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64
     );
-    if let Ok(s) = serde_json::to_string_pretty(&next) {
-        let tmp = st.data_path.with_extension("json.tmp");   // 原子写入，防写坏
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, &st.data_path);
+    // 让事务持锁写完，不因浏览器提前断开而和下一次保存交错。
+    tokio::spawn(async move {
+        let _lock = st.state_write.lock().await;
+        read_state(&st.data_path).await.map_err(|_| state_error())?;
+        let tmp = st.data_path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(&next).map_err(|_| state_error())?;
+        if tokio::fs::write(&tmp, bytes).await.is_err() || tokio::fs::rename(&tmp, &st.data_path).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(state_error());
         }
-    }
-    Json(next)
+        Ok(Json(next))
+    }).await.map_err(|_| state_error())?
 }
 
 async fn abort_req(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
@@ -221,10 +246,7 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
     let secs = body["timeout"].as_f64().unwrap_or(30.0).clamp(0.05, 600.0);
     let id = body["id"].as_str().unwrap_or_default().to_string();
 
-    let token = CancellationToken::new();
-    if !id.is_empty() {
-        st.cancels.lock().await.insert(id.clone(), token.clone());
-    }
+    let token = ext.map(|parent| parent.child_token()).unwrap_or_default();
 
     let mut req = client().request(m, url).timeout(Duration::from_secs_f64(secs));
     let mut header_err: Option<String> = None;
@@ -253,9 +275,6 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
         req = req.headers(hmap);
     }
     if let Some(e) = header_err {
-        if !id.is_empty() {
-            st.cancels.lock().await.remove(&id);
-        }
         return err(e);
     }
     if !["GET", "HEAD"].contains(&method.as_str()) {
@@ -265,79 +284,57 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
         }
     }
 
-    let res = tokio::select! {
-        _ = token.cancelled() => {
-            if !id.is_empty() {
-                st.cancels.lock().await.remove(&id);
-            }
-            return err("已取消".into());
+    if !id.is_empty() {
+        st.cancels.lock().await.insert(id.clone(), token.clone());
+    }
+    let request = async {
+        let res = req.send().await?;
+        let status = res.status().as_u16();
+        let status_text = res.status().canonical_reason().unwrap_or("").to_string();
+        let final_url = res.url().to_string();
+        let ct = res
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let mut headers = serde_json::Map::new();
+        for (k, v) in res.headers() {
+            headers.insert(k.to_string(), json!(v.to_str().unwrap_or("")));
         }
-        _ = async {
-            match &ext {
-                Some(e) => e.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        } => {
-            if !id.is_empty() {
-                st.cancels.lock().await.remove(&id);
-            }
-            return err("已取消".into());
-        }
-        r = req.send() => match r {
-            Ok(r) => r,
-            Err(e) => {
-                if !id.is_empty() {
-                    st.cancels.lock().await.remove(&id);
-                }
-                return err(if e.is_timeout() {
-                    format!("请求超过 {:.0}s 没有响应，已中断。可在发送按钮左侧调整超时秒数", secs)
-                } else if e.is_connect() {
-                    format!("连不上目标：{e}（检查地址/端口/网络）")
-                } else {
-                    e.to_string()
-                });
-            }
+        let bytes = res.bytes().await?;
+        let low = ct.to_lowercase();
+        let is_text = ["text", "json", "xml", "javascript", "html", "csv"]
+            .iter()
+            .any(|s| low.contains(s));
+        let body_s = if is_text {
+            String::from_utf8_lossy(&bytes).to_string()
+        } else {
+            format!("[二进制 {} 字节，content-type: {ct}]", bytes.len())
+        };
+        Ok::<_, reqwest::Error>(json!({
+            "status": status,
+            "statusText": status_text,
+            "headers": headers,
+            "body": body_s,
+            "size": bytes.len(),
+            "ms": t0.elapsed().as_millis() as u64,
+            "finalUrl": final_url,
+        }))
+    };
+    let result = tokio::select! {
+        _ = token.cancelled() => err("已取消".into()),
+        result = request => match result {
+            Ok(response) => response,
+            Err(e) if e.is_timeout() => err(format!("请求超过 {secs}s，已中断。可在发送按钮左侧调整超时秒数")),
+            Err(e) if e.is_connect() => err("连不上目标（检查地址/端口/网络）".into()),
+            Err(e) => err(e.without_url().to_string()),
         },
     };
     if !id.is_empty() {
         st.cancels.lock().await.remove(&id);
     }
-
-    let status = res.status().as_u16();
-    let status_text = res.status().canonical_reason().unwrap_or("").to_string();
-    let final_url = res.url().to_string();
-    let ct = res
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let mut headers = serde_json::Map::new();
-    for (k, v) in res.headers() {
-        headers.insert(k.to_string(), json!(v.to_str().unwrap_or("")));
-    }
-    let bytes = match res.bytes().await {
-        Ok(b) => b,
-        Err(e) => return err(e.to_string()),
-    };
-    let low = ct.to_lowercase();
-    let is_text = ["text", "json", "xml", "javascript", "html", "csv"]
-        .iter()
-        .any(|s| low.contains(s));
-    let body_s = if is_text {
-        String::from_utf8_lossy(&bytes).to_string()
-    } else {
-        format!("[二进制 {} 字节，content-type: {ct}]", bytes.len())
-    };
-    json!({
-        "status": status,
-        "statusText": status_text,
-        "headers": headers,
-        "body": body_s,
-        "size": bytes.len(),
-        "ms": t0.elapsed().as_millis() as u64,
-        "finalUrl": final_url,
-    })
+    result
 }
 
 fn main() {
@@ -361,6 +358,7 @@ fn main() {
             let state = Arc::new(AppState {
                 cancels: Mutex::new(HashMap::new()),
                 data_path,
+                state_write: Mutex::new(()),
             });
 
             // 8799 被占（比如 node 版在跑）就退到随机端口，两者可并存
@@ -378,7 +376,8 @@ fn main() {
                 .route("/api/abort", post(abort_req))
                 .route("/api/state", get(state_get).post(state_post))
                 .with_state(state)
-                .layer(middleware::from_fn(local_guard));
+                .layer(DefaultBodyLimit::max(20 * 1024 * 1024))
+                .layer(middleware::from_fn_with_state(port, local_guard));
             tauri::async_runtime::spawn(async move {
                 let _ = axum::serve(listener, router).await;
             });
@@ -407,37 +406,56 @@ fn main() {
 mod tests {
     use super::*;
 
-    // 安全边界：这里一旦放宽，任意网页都能把本机当内网跳板
+    #[tokio::test]
+    async fn corrupt_state_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("api-tool-state-test-{}", std::process::id()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let path = dir.join("data.json");
+        tokio::fs::write(&path, "{").await.unwrap();
+        let st = Arc::new(AppState { cancels: Mutex::new(HashMap::new()), data_path: path.clone(), state_write: Mutex::new(()) });
+        let read = state_get(State(st.clone())).await.into_response().status();
+        let write = state_post(State(st), Json(json!({"env": {"name": "sample"}}))).await.into_response().status();
+        let saved = tokio::fs::read_to_string(&path).await.unwrap();
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+        assert_eq!(read.as_u16(), 500);
+        assert_eq!(write.as_u16(), 500);
+        assert_eq!(saved, "{");
+    }
+
+    #[tokio::test]
+    async fn cancels_after_response_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started, sent) = tokio::sync::oneshot::channel();
+        let upstream = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = [0; 1024];
+            socket.read(&mut data).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\nstart").await.unwrap();
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let state = Arc::new(AppState { cancels: Mutex::new(HashMap::new()), data_path: PathBuf::new(), state_write: Mutex::new(()) });
+        let st = state.clone();
+        let task = tokio::spawn(async move {
+            send_once(&st, &json!({"id": "slow-body", "timeout": 2, "url": format!("http://{addr}")}), None).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), sent).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = abort_req(State(state), Json(json!({"id": "slow-body"}))).await;
+        let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+        upstream.abort();
+        assert_eq!(result["error"], "已取消");
+    }
+
     #[test]
-    fn allows_only_loopback_authorities() {
-        for ok in [
-            "127.0.0.1",
-            "127.0.0.1:8799",
-            "http://127.0.0.1:52569",
-            "https://127.0.0.1",
-            "localhost",
-            "localhost:8080",
-            "http://localhost:3000/path",
-            "[::1]",
-            "[::1]:8799",
-            "http://[::1]:8799/api/state",
-        ] {
-            assert!(local_authority(ok), "应放行：{ok}");
-        }
-        for bad in [
-            "",
-            "evil.example",
-            "https://evil.example",
-            "evil.example:443",
-            "36.139.127.232:7199",
-            "127.0.0.1.evil.com",
-            "localhost.evil.com",
-            "notlocalhost",
-            "http://192.168.1.1",
-            "http://10.0.0.1:8080",
-        ] {
-            assert!(!local_authority(bad), "应拦截：{bad}");
-        }
+    fn validates_listener_authority() {
+        assert!(local_authority("127.0.0.1:8799", 8799));
+        assert!(local_authority("localhost:8799", 8799));
+        assert!(local_authority("localhost", 80));
+        assert!(!local_authority("localhost:3000", 8799));
+        assert!(!local_authority("example.com:8799", 8799));
     }
 
     #[test]

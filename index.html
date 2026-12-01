@@ -459,10 +459,19 @@ $('#pasteCurl').onclick = async () => {
   }
 }
 
-let saveTimer
-const persist = () => { clearTimeout(saveTimer); saveTimer = setTimeout(async () => {
-  state = await (await fetch('/api/state', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(state) })).json()
-}, 240) }
+let saveTimer, saving = Promise.resolve(), canPersist = false
+const persist = () => {
+  if (!canPersist) return
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    const body = JSON.stringify(state)
+    saving = saving.then(async () => {
+      const res = await fetch('/api/state', { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+      if (!res.ok) throw new Error('写入失败')
+    }).catch(() => toast('保存失败，本次修改尚未写入本地文件', true))
+    return saving
+  }, 240)
+}
 
 /* ---------------- 键值编辑器 ---------------- */
 function kvEditor(el, obj, onChange) {
@@ -546,17 +555,17 @@ function renderSide() {
     list.innerHTML = groups.map((g) => `
       <div class="grp">
         <div class="gh"><span>▾</span><span class="nm">${esc(g.name)}</span>
-          <span class="tools"><button class="iconbtn" data-run="${g.id}" title="运行该分组全部请求（回归测试）">▶</button><button class="iconbtn" data-add="${g.id}" title="把当前请求存进该组">＋</button><button class="iconbtn" data-delg="${g.id}" title="删除分组">×</button></span>
+          <span class="tools"><button class="iconbtn" data-run="${esc(g.id)}" title="运行该分组全部请求（回归测试）">▶</button><button class="iconbtn" data-add="${esc(g.id)}" title="把当前请求存进该组">＋</button><button class="iconbtn" data-delg="${esc(g.id)}" title="删除分组">×</button></span>
         </div>
-        ${g.requests.map((r) => `<div class="req ${activeReq === r.id ? 'active' : ''}" data-req="${g.id}:${r.id}">
-          <span class="m ${r.method}">${r.method}</span><span class="nm" title="${esc(r.url)}">${esc(r.name || r.url)}</span>
-          <button class="iconbtn x" data-delr="${g.id}:${r.id}">×</button></div>`).join('')}
+        ${g.requests.map((r) => `<div class="req ${activeReq === r.id ? 'active' : ''}" data-req="${esc(g.id)}:${esc(r.id)}">
+          <span class="m ${esc(r.method)}">${esc(r.method)}</span><span class="nm" title="${esc(r.url)}">${esc(r.name || r.url)}</span>
+          <button class="iconbtn x" data-delr="${esc(g.id)}:${esc(r.id)}">×</button></div>`).join('')}
       </div>`).join('')
     return
   }
   const his = state.history.filter((h) => !q || h.url.toLowerCase().includes(q))
   list.innerHTML = his.length
-    ? `<div class="hisops"><span class="dim">共 ${his.length} 条</span><button class="iconbtn" id="clrHis" title="清空全部历史">清空</button></div>` + his.map((h) => `<div class="req" data-his="${h.id}"><span class="m ${h.method}">${h.method}</span><span class="nm" title="${esc(h.url)}">${esc(h.url.replace(/^https?:\/\//, ''))}</span><span class="pill ${h.status >= 400 || !h.status ? 'err' : 'ok'}" style="padding:1px 6px;font-size:10.5px">${h.status || 'ERR'}</span></div>`).join('')
+    ? `<div class="hisops"><span class="dim">共 ${his.length} 条</span><button class="iconbtn" id="clrHis" title="清空全部历史">清空</button></div>` + his.map((h) => `<div class="req" data-his="${esc(h.id)}"><span class="m ${esc(h.method)}">${esc(h.method)}</span><span class="nm" title="${esc(h.url)}">${esc(h.url.replace(/^https?:\/\//, ''))}</span><span class="pill ${h.status >= 400 || !h.status ? 'err' : 'ok'}" style="padding:1px 6px;font-size:10.5px">${esc(h.status || 'ERR')}</span></div>`).join('')
     : '<div class="empty">还没有请求记录。</div>'
 }
 
@@ -643,6 +652,7 @@ function markBad(name) {
 /* ---------------- 发送 ---------------- */
 let pendingAbort = null, pendingId = null
 let qTimer            // 搜索防抖定时器
+const requestTimeout = () => Math.min(600, Math.max(1, Number($('#timeout').value) || 30))
 async function send() {
   if (pendingAbort) {   // 发送中再点 = 停止（批量任务整批中断）
     pendingAbort.abort()
@@ -667,7 +677,7 @@ async function send() {
 
   const times = Math.max(1, Math.min(1000, Math.round(Number($('#times').value)) || 1))
   const conc = Math.max(1, Math.min(200, Math.round(Number($('#conc').value)) || 1))
-  const timeout = Math.max(1, Number($('#timeout').value) || 30) * 1000
+  const timeout = requestTimeout()
   pendingId = uid(); pendingAbort = new AbortController()
   const setStop = (on) => { $('#send').textContent = on ? '停止' : '发送'; $('#send').classList.toggle('stop', on) }
   setStop(true)
@@ -941,7 +951,7 @@ $('#list').onclick = async (e) => {
 async function runGroup(g) {
   if (!g.requests.length) return toast('该分组没有请求', true)
   if (pendingAbort) return toast('有请求正在运行，先停止它', true)
-  const timeout = Math.max(1, Number($('#timeout').value) || 30) * 1000
+  const timeout = requestTimeout()
   pendingId = uid(); pendingAbort = new AbortController()
   const setStop = (on) => { $('#send').textContent = on ? '停止' : '发送'; $('#send').classList.toggle('stop', on) }
   setStop(true)
@@ -1014,6 +1024,24 @@ $('#expBtn').onclick = () => {
 }
 
 // Postman v2.x collection → 本工具的分组结构
+const normalizeImport = (groups) => {
+  if (!Array.isArray(groups)) throw new Error('集合必须是数组')
+  return groups.map((g) => {
+    if (!g || !Array.isArray(g.requests)) throw new Error('分组缺少请求列表')
+    const requests = g.requests.map((r) => {
+      if (!r || typeof r.url !== 'string' || !r.url.trim()) throw new Error('请求缺少 URL')
+      const method = typeof r.method === 'string' ? r.method.toUpperCase() : r.method == null ? 'GET' : ''
+      if (!METHODS.includes(method)) throw new Error('请求方法不受支持')
+      const headers = r.headers ?? {}
+      if (typeof headers !== 'object' || Array.isArray(headers) || Object.values(headers).some((v) => typeof v !== 'string')) throw new Error('请求头必须是文本键值对')
+      const bodyType = r.bodyType ?? 'json'
+      if (!['none', 'json', 'form', 'text'].includes(bodyType) || (r.body != null && typeof r.body !== 'string')) throw new Error('请求体格式无效')
+      return { id: uid(), name: typeof r.name === 'string' && r.name ? r.name : r.url, method, url: r.url, headers, bodyType, body: r.body ?? '' }
+    })
+    return { id: uid(), name: typeof g.name === 'string' && g.name ? g.name : '导入', requests }
+  })
+}
+
 const fromPostman = (col) => {
   const groups = []
   const walk = (items, name) => {
@@ -1028,12 +1056,12 @@ const fromPostman = (col) => {
       for (const h of r.header || []) if (h.key) headers[h.key] = h.value ?? ''
       const mode = r.body?.mode
       reqs.push({
-        id: uid(), name: it.name || url, method: (r.method || 'GET').toUpperCase(), url, headers,
+        name: it.name || url, method: r.method ?? 'GET', url, headers,
         bodyType: mode === 'raw' ? (r.body?.options?.raw?.language === 'json' ? 'json' : 'text') : mode === 'urlencoded' ? 'form' : 'none',
         body: mode === 'raw' ? (r.body.raw || '') : mode === 'urlencoded' ? (r.body.urlencoded || []).map((kv) => `${kv.key}=${kv.value ?? ''}`).join('&') : '',
       })
     }
-    if (reqs.length) groups.push({ id: uid(), name: name || '导入', requests: reqs })
+    if (reqs.length) groups.push({ name: name || '导入', requests: reqs })
   }
   walk(col.item || [], col.info?.name)
   return groups
@@ -1044,15 +1072,16 @@ $('#file').onchange = async (e) => {
   const f = e.target.files[0]
   e.target.value = ''
   if (!f) return
+  if (f.size > 10 * 1024 * 1024) return toast('集合文件超过 10 MB', true)
   try {
     const data = JSON.parse(await f.text())
-    let groups = data.info?.schema?.includes('postman') ? fromPostman(data) : (Array.isArray(data) ? data : (data.collections || []))
-    groups = groups.filter((g) => g && Array.isArray(g.requests)).map((g) => ({ id: uid(), name: g.name || '导入', requests: g.requests.map((r) => ({ ...r, id: uid() })) }))
+    const raw = typeof data?.info?.schema === 'string' && data.info.schema.includes('postman') ? fromPostman(data) : (Array.isArray(data) ? data : data?.collections)
+    const groups = normalizeImport(raw)
     if (!groups.length) return toast('没解析出集合，检查文件格式', true)
     state.collections.push(...groups)
     renderSide(); persist()
     toast(`已导入 ${groups.length} 个分组、共 ${groups.reduce((n, g) => n + g.requests.length, 0)} 个请求`)
-  } catch { toast('JSON 解析失败', true) }
+  } catch (err) { toast('导入失败：' + (err.name === 'SyntaxError' ? '不是合法 JSON' : err.message), true) }
 }
 
 /* ---------------- 快捷 Header ---------------- */
@@ -1178,7 +1207,7 @@ $('#diffBtn').onclick = () => {
   if (!items.length) return toast('本次会话只有一条响应，再发一次才能对比', true)
   const mask = document.createElement('div')
   mask.className = 'modal-mask'
-  mask.innerHTML = `<div class="modal" style="width:520px"><h3>与哪条响应对比？</h3><div class="difflist">${items.map((it, i) => `<button class="diffitem" data-i="${i}"><b>${it.status}</b>　${esc(it.url.replace(/^https?:\/\//, '').slice(0, 64))}<span class="dim">　${new Date(it.at).toLocaleTimeString()}</span></button>`).join('')}</div><div class="acts"><button class="btn" data-x>取消</button></div></div>`
+  mask.innerHTML = `<div class="modal" style="width:520px"><h3>与哪条响应对比？</h3><div class="difflist">${items.map((it, i) => `<button class="diffitem" data-i="${i}"><b>${esc(it.status)}</b>　${esc(it.url.replace(/^https?:\/\//, '').slice(0, 64))}<span class="dim">　${new Date(it.at).toLocaleTimeString()}</span></button>`).join('')}</div><div class="acts"><button class="btn" data-x>取消</button></div></div>`
   document.body.append(mask)
   mask.querySelector('[data-x]').onclick = () => mask.remove()
   mask.onclick = (e) => { if (e.target === mask) mask.remove() }
@@ -1199,7 +1228,15 @@ $('#diffBtn').onclick = () => {
   $('#method').innerHTML = METHODS.map((m) => `<option>${m}</option>`).join('')
   paintMethod()
 
-  try { state = await (await fetch('/api/state')).json() } catch { toast('读取本地数据失败', true) }
+  let loaded = false
+  try {
+    const res = await fetch('/api/state')
+    if (!res.ok) throw new Error('读取失败')
+    const saved = await res.json()
+    if (!Array.isArray(saved.collections) || !Array.isArray(saved.history)) throw new Error('数据格式错误')
+    state = saved
+    loaded = true
+  } catch { toast('读取本地数据失败，已暂停自动保存；请检查数据文件后刷新', true) }
   // 旧数据迁移：单套 env → 多环境
   if (!state.envs || !Object.keys(state.envs).length) {
     state.envs = { '默认': state.env && Object.keys(state.env).length ? state.env : { baseUrl: 'http://localhost:8080', token: '' } }
@@ -1214,6 +1251,7 @@ $('#diffBtn').onclick = () => {
     kvEditor($('#kvHeaders'), { Authorization: 'Bearer {{token}}' }, updateCounts)
     syncParamsFromUrl()
   }
+  canPersist = loaded
 })()
 </script>
 </body>
