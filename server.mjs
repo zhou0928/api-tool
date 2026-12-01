@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 const DIR = dirname(fileURLToPath(import.meta.url))
 const SELFTEST = process.argv.includes('--selftest')
 const DATA = join(DIR, SELFTEST ? 'data.selftest.json' : 'data.json')
+const MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 const SKIP_HEADERS = new Set(['host', 'content-length', 'connection', 'accept-encoding', 'origin', 'referer', 'user-agent'])
 
 const json = (res, code, obj) => {
@@ -95,8 +96,12 @@ async function send({ method = 'GET', url, headers = {}, body, timeout, id, extS
     const buf = Buffer.from(await res.arrayBuffer())
     const rh = {}
     for (const [k, v] of res.headers) rh[k] = v
-    const isText = /text|json|xml|javascript|html|csv/i.test(res.headers.get('content-type') || '')
-    return { status: res.status, statusText: res.statusText, headers: rh, body: isText ? buf.toString('utf8') : `[二进制 ${buf.length} 字节，content-type: ${res.headers.get('content-type')}]`, size: buf.length, ms: Date.now() - t0, finalUrl: res.url }
+    const media = (rh['content-type'] || '').split(';', 1)[0].trim().toLowerCase()
+    const isText = media.startsWith('text/') || /\/(?:json|xml|(?:x-)?javascript|html|csv)$|\+(?:json|xml)$/.test(media)
+    const bodyData = isText || !buf.length ? {} : buf.length <= MAX_DOWNLOAD_BYTES
+      ? { bodyEncoding: 'base64', bodyBase64: buf.toString('base64') }
+      : { bodyEncoding: 'unavailable' }
+    return { status: res.status, statusText: res.statusText, headers: rh, body: isText ? buf.toString('utf8') : buf.length ? `[二进制 ${buf.length} 字节，content-type: ${res.headers.get('content-type')}]` : '', size: buf.length, ms: Date.now() - t0, finalUrl: res.url, ...bodyData }
   } catch (e) {
     if (ac.signal.aborted || extSignal?.aborted) throw new Error('已取消')
     if (e.name === 'TimeoutError') throw new Error(`请求超过 ${t / 1000}s 没有响应，已中断。可在发送按钮左侧调整超时秒数`)
@@ -112,8 +117,9 @@ async function sendBatch({ times = 1, concurrency = 1, id = '', ...opts }) {
   const c = Math.max(1, Math.min(200, Number(concurrency) || 1))
   const ac = new AbortController()
   if (id) batches.set(String(id), ac)
-  const results = []
-  let next = 0
+  const ms = [], errors = []
+  const statusClasses = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, other: 0 }
+  let fail = 0, next = 0, last = null
   const t0 = Date.now()
   const worker = async () => {
     while (next < n) {
@@ -121,9 +127,14 @@ async function sendBatch({ times = 1, concurrency = 1, id = '', ...opts }) {
       if (ac.signal.aborted) return
       try {
         const r = await send({ ...opts, id: `${id}:${i}`, extSignal: ac.signal })
-        results.push({ ok: true, ms: r.ms, resp: r })
+        const statusClass = `${Math.floor(r.status / 100)}xx`
+        statusClasses[statusClass in statusClasses ? statusClass : 'other']++
+        ms.push(r.ms)
+        last = r
       } catch (e) {
-        results.push({ ok: false, error: String(e?.message || e) })
+        fail++
+        const error = String(e?.message || e)
+        if (errors.length < 3 && !errors.includes(error)) errors.push(error)
       }
     }
   }
@@ -132,18 +143,15 @@ async function sendBatch({ times = 1, concurrency = 1, id = '', ...opts }) {
   } finally {
     if (id) batches.delete(String(id))
   }
-  const ok = results.filter((r) => r.ok)
-  const fail = results.filter((r) => !r.ok)
-  const ms = ok.map((r) => r.ms).sort((a, b) => a - b)
+  ms.sort((a, b) => a - b)
   const pct = (q) => (ms.length ? ms[Math.min(ms.length - 1, Math.floor(ms.length * q))] : 0)
   return {
     aborted: ac.signal.aborted,
     times: n, concurrency: c, wall: Date.now() - t0,
-    ok: ok.length, fail: fail.length,
+    ok: ms.length, fail, statusClasses,
     avg: ms.length ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : 0,
     min: ms[0] || 0, p95: pct(0.95), max: ms.at(-1) || 0,
-    errors: [...new Set(fail.map((f) => f.error))].slice(0, 3),
-    last: ok.at(-1)?.resp || null,
+    errors, last,
   }
 }
 

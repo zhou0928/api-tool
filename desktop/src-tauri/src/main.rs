@@ -10,6 +10,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 const INDEX_HTML: &str = include_str!("../../../index.html");
 const SEED_DATA: &str = include_str!("../../../data.example.json");
+const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
 const SKIP: [&str; 7] = ["host", "content-length", "connection", "accept-encoding", "origin", "referer", "user-agent"];
 
 struct AppState {
@@ -155,6 +157,31 @@ async fn api_batch(State(st): State<Arc<AppState>>, Json(body): Json<Value>) -> 
     Json(send_batch(st, &body).await)
 }
 
+#[derive(Default)]
+struct BatchResponses {
+    ms: Vec<u64>,
+    fail: usize,
+    errors: Vec<String>,
+    status_classes: [usize; 5],
+    last: Value,
+}
+
+impl BatchResponses {
+    fn record(&mut self, result: Value) {
+        if let Some(error) = result["error"].as_str() {
+            self.fail += 1;
+            if self.errors.len() < 3 && !self.errors.iter().any(|e| e == error) {
+                self.errors.push(error.to_owned());
+            }
+        } else {
+            let class = result["status"].as_u64().unwrap_or(0) / 100;
+            self.status_classes[match class { 2..=5 => (class - 2) as usize, _ => 4 }] += 1;
+            self.ms.push(result["ms"].as_u64().unwrap_or(0));
+            self.last = result;
+        }
+    }
+}
+
 // 批量发送：在服务端扇出，绕开浏览器「同源最多 6 个并发连接」的限制
 async fn send_batch(st: Arc<AppState>, body: &Value) -> Value {
     let times = body["times"].as_u64().unwrap_or(1).clamp(1, 1000);
@@ -166,7 +193,7 @@ async fn send_batch(st: Arc<AppState>, body: &Value) -> Value {
     }
     let t0 = Instant::now();
     let counter = Arc::new(Mutex::new(0u64));
-    let results = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let results = Arc::new(Mutex::new(BatchResponses::default()));
     let mut handles = Vec::new();
     for _ in 0..conc.min(times) {
         let stc = st.clone();
@@ -193,7 +220,7 @@ async fn send_batch(st: Arc<AppState>, body: &Value) -> Value {
                     o.insert("id".into(), json!(format!("{idc}:{i}")));
                 }
                 let r = send_once(&stc, &one, Some(tk.clone())).await;
-                rs.lock().await.push(r);
+                rs.lock().await.record(r);
             }
         }));
     }
@@ -203,30 +230,24 @@ async fn send_batch(st: Arc<AppState>, body: &Value) -> Value {
     if !id.is_empty() {
         st.cancels.lock().await.remove(&id);
     }
-    let all = results.lock().await.clone();
-    let ok: Vec<&Value> = all.iter().filter(|r| r.get("error").is_none()).collect();
-    let fails: Vec<&Value> = all.iter().filter(|r| r.get("error").is_some()).collect();
-    let (avg, min, p95, max) = stats(ok.iter().filter_map(|r| r["ms"].as_u64()).collect());
-    let errors: Vec<String> = {
-        let mut e: Vec<String> = fails.iter().filter_map(|f| f["error"].as_str().map(String::from)).collect();
-        e.sort();
-        e.dedup();
-        e.truncate(3);
-        e
-    };
+    let mut results = results.lock().await;
+    let ok = results.ms.len();
+    let (avg, min, p95, max) = stats(std::mem::take(&mut results.ms));
+    let [http2, http3, http4, http5, other] = results.status_classes;
     json!({
         "aborted": token.is_cancelled(),
         "times": times,
         "concurrency": conc,
         "wall": t0.elapsed().as_millis() as u64,
-        "ok": ok.len(),
-        "fail": fails.len(),
+        "ok": ok,
+        "fail": results.fail,
+        "statusClasses": {"2xx": http2, "3xx": http3, "4xx": http4, "5xx": http5, "other": other},
         "avg": avg,
         "min": min,
         "p95": p95,
         "max": max,
-        "errors": errors,
-        "last": ok.last().map(|v| (*v).clone()).unwrap_or(Value::Null),
+        "errors": std::mem::take(&mut results.errors),
+        "last": std::mem::take(&mut results.last),
     })
 }
 
@@ -303,16 +324,18 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
             headers.insert(k.to_string(), json!(v.to_str().unwrap_or("")));
         }
         let bytes = res.bytes().await?;
-        let low = ct.to_lowercase();
-        let is_text = ["text", "json", "xml", "javascript", "html", "csv"]
-            .iter()
-            .any(|s| low.contains(s));
-        let body_s = if is_text {
+        let media = ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        let subtype = media.split_once('/').map(|(_, sub)| sub).unwrap_or_default();
+        let is_text = media.starts_with("text/")
+            || matches!(subtype, "json" | "xml" | "javascript" | "x-javascript" | "html" | "csv")
+            || subtype.ends_with("+json")
+            || subtype.ends_with("+xml");
+        let body_s = if is_text || bytes.is_empty() {
             String::from_utf8_lossy(&bytes).to_string()
         } else {
             format!("[二进制 {} 字节，content-type: {ct}]", bytes.len())
         };
-        Ok::<_, reqwest::Error>(json!({
+        let mut response = json!({
             "status": status,
             "statusText": status_text,
             "headers": headers,
@@ -320,7 +343,16 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
             "size": bytes.len(),
             "ms": t0.elapsed().as_millis() as u64,
             "finalUrl": final_url,
-        }))
+        });
+        if !is_text && !bytes.is_empty() {
+            if bytes.len() <= MAX_DOWNLOAD_BYTES {
+                response["bodyEncoding"] = json!("base64");
+                response["bodyBase64"] = Value::String(STANDARD.encode(&bytes));
+            } else {
+                response["bodyEncoding"] = json!("unavailable");
+            }
+        }
+        Ok::<_, reqwest::Error>(response)
     };
     let result = tokio::select! {
         _ = token.cancelled() => err("已取消".into()),
@@ -405,6 +437,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn batch_and_single_return_expected_response_details() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let counter = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route("/", get(move || {
+            let pos = counter.fetch_add(1, Ordering::Relaxed);
+            async move {
+                let code = [200, 304, 404, 503][pos % 4];
+                (StatusCode::from_u16(code).unwrap(), [(header::CONTENT_TYPE, "application/octet-stream")], vec![0u8, 1, 127, 128, 255])
+            }
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let st = Arc::new(AppState { cancels: Mutex::new(HashMap::new()), data_path: PathBuf::new(), state_write: Mutex::new(()) });
+        let batch = send_batch(st.clone(), &json!({"url": url, "times": 4, "concurrency": 1, "timeout": 2})).await;
+        let single = send_once(&st, &json!({"url": url, "timeout": 2}), None).await;
+        upstream.abort();
+        assert_eq!(batch["statusClasses"], json!({"2xx": 1, "3xx": 1, "4xx": 1, "5xx": 1, "other": 0}));
+        assert_eq!(batch["last"]["status"], 503);
+        assert_eq!(batch["last"]["bodyBase64"], "AAF/gP8=");
+        assert_eq!(single["bodyEncoding"], "base64");
+        assert_eq!(single["bodyBase64"], "AAF/gP8=");
+    }
 
     #[tokio::test]
     async fn corrupt_state_is_not_overwritten() {

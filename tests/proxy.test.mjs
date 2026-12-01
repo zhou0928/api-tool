@@ -50,3 +50,45 @@ test('收到响应头后仍可取消慢响应体', async (t) => {
   assert.ok((await call('/api/abort', { id: 'slow-body' })).ok)
   assert.equal((await sending).error, '已取消')
 })
+
+const withUpstream = async (t, handler) => {
+  const upstream = createServer(handler)
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  t.after(() => { upstream.closeAllConnections(); upstream.close() })
+  return `http://127.0.0.1:${upstream.address().port}`
+}
+
+test('批量统计区分 HTTP 响应和请求失败，仍提供最后一个 HTTP 响应', async (t) => {
+  const statuses = [200, 304, 404, 503]
+  let i = 0
+  const url = await withUpstream(t, (req, res) => {
+    if (i === statuses.length) return req.socket.destroy()
+    res.writeHead(statuses[i++], { 'content-type': 'text/plain' }); res.end('test')
+  })
+  const batch = await (await call('/api/batch', { times: 5, concurrency: 1, url })).json()
+  assert.deepEqual(batch.statusClasses, { '2xx': 1, '3xx': 1, '4xx': 1, '5xx': 1, other: 0 })
+  assert.equal(batch.fail, 1)
+  assert.equal(batch.last.status, 503)
+})
+
+test('二进制响应可以按字节还原，不返回占位文本作为下载内容', async (t) => {
+  const bytes = Buffer.from([0, 1, 127, 128, 255])
+  const url = await withUpstream(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'application/octet-stream; name=example.txt' }); res.end(bytes)
+  })
+  const result = await (await call('/api/send', { url })).json()
+  assert.equal(result.bodyEncoding, 'base64')
+  assert.deepEqual(Buffer.from(result.bodyBase64, 'base64'), bytes)
+})
+
+
+test('超出下载上限的二进制只返回大小和摘要', async (t) => {
+  const bytes = Buffer.alloc(8 * 1024 * 1024 + 1)
+  const url = await withUpstream(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'application/octet-stream' }); res.end(bytes)
+  })
+  const result = await (await call('/api/send', { url })).json()
+  assert.equal(result.bodyEncoding, 'unavailable')
+  assert.equal(result.bodyBase64, undefined)
+  assert.equal(result.size, bytes.length)
+})

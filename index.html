@@ -322,7 +322,7 @@
         <button class="iconbtn" id="diffBtn" title="与本次会话更早的响应对比（内存态）">⇋</button>
         <button class="iconbtn" id="foldAll" title="折叠全部">折叠</button>
         <button class="iconbtn" id="unfoldAll" title="展开全部">展开</button>
-        <button class="iconbtn" id="dl" title="下载响应">↓</button>
+        <button class="iconbtn" id="dl" title="下载响应" disabled>↓</button>
         <button class="iconbtn" id="copy" title="复制响应">⧉</button>
       </div>
       <div class="resp-body" id="respBody"><div id="respContent"></div></div>
@@ -341,6 +341,7 @@ const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']
 
 let state = { env: {}, envs: null, envActive: '', draft: null, collections: [], history: [] }
 let respText = '', respHeaders = '', activeReq = null, sideTab = 'col', query = ''
+let respPayload = null
 let respStack = []   // 本次会话的最近响应（内存态，供响应 Diff 用）
 
 // 响应栈：只保留 ≤500KB 的 body 供 Diff 用，超大响应不占内存（30 条上限不变）
@@ -474,9 +475,9 @@ const persist = () => {
 }
 
 /* ---------------- 键值编辑器 ---------------- */
-function kvEditor(el, obj, onChange) {
+function kvEditor(el, items, onChange) {
   el.innerHTML = ''
-  const entries = Object.entries(obj || {})
+  const entries = Array.isArray(items) ? items : Object.entries(items || {})
   const rows = entries.length ? entries : [['', '']]
   rows.forEach(([k, v]) => el.append(kvRow(el, k, v, onChange)))
   if (entries.length) el.append(kvRow(el, '', '', onChange, false))
@@ -490,13 +491,16 @@ function kvRow(el, k, v, onChange, removable = true) {
   const emit = () => {
     cb.parentElement.classList.toggle('off', !cb.checked)
     onChange(read())
-    if (ki.value && row === el.lastElementChild) el.append(kvRow(el, '', '', onChange, false))
+    if ((ki.value || vi.value) && row === el.lastElementChild) {
+      x.style.visibility = ''
+      el.append(kvRow(el, '', '', onChange, false))
+    }
   }
   const read = () => {
-    const out = {}
+    const out = []
     el.querySelectorAll('.row').forEach((r) => {
       const [c, a, b] = r.querySelectorAll('input')
-      if (a.value.trim() && c.checked) out[a.value.trim()] = b.value
+      if (c.checked && (a.value || b.value)) out.push([a.value, b.value])
     })
     return out
   }
@@ -508,37 +512,28 @@ function kvRow(el, k, v, onChange, removable = true) {
 
 /* ---------------- URL 与 Params 同步 ---------------- */
 function parseUrl(u) {
-  const m = String(u).match(/^([^?#]*)\?([^#]*)/)
-  if (!m) return { base: u, params: {} }
-  const params = {}
-  new URLSearchParams(m[2]).forEach((v, k) => { params[k] = v })
-  return { base: m[1], params }
+  const hashAt = u.indexOf('#')
+  const hash = hashAt < 0 ? '' : u.slice(hashAt)
+  const main = hashAt < 0 ? u : u.slice(0, hashAt)
+  const queryAt = main.indexOf('?')
+  const base = queryAt < 0 ? main : main.slice(0, queryAt)
+  const params = [...new URLSearchParams(queryAt < 0 ? '' : main.slice(queryAt + 1))]
+  return { base, params, hash }
 }
 
 function syncParamsFromUrl() {
   const { params } = parseUrl($('#url').value)
-  kvEditor($('#kvParams'), params, (obj) => {
-    const base = parseUrl($('#url').value).base
-    const qs = new URLSearchParams(obj).toString()
-    $("#url").value = qs ? base + '?' + qs : base
+  kvEditor($('#kvParams'), params, (pairs) => {
+    const { base, hash } = parseUrl($('#url').value)
+    const qs = new URLSearchParams(pairs).toString()
+    $('#url').value = base + (qs ? '?' + qs : '') + hash
     updateCounts()
   })
   updateCounts()
 }
 
-function applyParamsToUrl() {
-  const obj = {}
-  $('#kvParams').querySelectorAll('.row').forEach((r) => {
-    const [c, a, b] = r.querySelectorAll('input')
-    if (a.value.trim() && c.checked) obj[a.value.trim()] = b.value
-  })
-  const base = parseUrl($('#url').value).base
-  const qs = new URLSearchParams(obj).toString()
-  $('#url').value = qs ? base + '?' + qs : base
-}
-
 const updateCounts = () => {
-  const p = Object.keys(parseUrl($('#url').value).params).length
+  const p = parseUrl($('#url').value).params.length
   const h = readHeaders()
   $('#cntP').textContent = p
   $('#cntH').textContent = Object.keys(h).length
@@ -684,6 +679,7 @@ async function send() {
   $('#pill').className = 'pill'
   $('#pill').innerHTML = '<span class="spinner"></span>'
   $('#meta').textContent = ''
+  setResponse(null)
   try {
     // 并发扇出交给服务端：浏览器对同源最多 6 个连接，前端 worker 池压不上去
     const post = (path, payload) => fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: pendingAbort.signal, body: JSON.stringify(payload) }).then((r) => r.json())
@@ -695,7 +691,6 @@ async function send() {
       const b = await post('/api/batch', { ...req, url, headers, body, timeout, times, concurrency: conc, id: pendingId })
       if (b.error) throw new Error(b.error)
       if (b.aborted) throw Object.assign(new Error('已取消'), { name: 'AbortError' })
-      if (!b.last) throw new Error(b.errors?.[0] || '全部请求失败')
       finishBatch(b)
     }
   } catch (e) {
@@ -710,10 +705,17 @@ async function send() {
   }
 }
 
+function setResponse(d) {
+  respPayload = d
+  respText = d?.body || ''
+  respHeaders = Object.entries(d?.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')
+  $('#dl').disabled = !respText || d?.bodyEncoding === 'unavailable'
+  $('#dl').title = d?.bodyEncoding === 'unavailable' ? '二进制响应超过 8 MiB，不能下载' : '下载响应'
+}
+
 function finishSingle(d) {
   pushStack(d)
-  respText = d.body
-  respHeaders = Object.entries(d.headers).map(([k, v]) => `${k}: ${v}`).join('\n')
+  setResponse(d)
   $('#pill').className = 'pill ' + (d.status < 300 ? 'ok' : d.status < 400 ? 'warn' : 'err')
   $('#pill').textContent = `${d.status} ${d.statusText || ''}`.trim()
   $('#meta').textContent = `${d.ms}ms · ${fmtSize(d.size)}`
@@ -723,13 +725,22 @@ function finishSingle(d) {
 
 function finishBatch(b) {
   const d = b.last
+  const sc = b.statusClasses || {}
+  const counts = Object.entries(sc).filter(([, count]) => count).map(([code, count]) => `${code === 'other' ? '其他响应' : code} ${count}`)
+  if (b.fail) counts.push(`请求失败 ${b.fail}`)
+  const timing = b.ok ? ` · avg ${b.avg}ms · P95 ${b.p95}ms · max ${b.max}ms` : ''
+  $('#meta').textContent = [b.concurrency > 1 ? `并发 ${b.concurrency}` : '', `${b.times} 次`, ...counts].filter(Boolean).join(' · ') + timing + ` · 墙钟 ${b.wall}ms`
+  if (!d) {
+    $('#pill').className = 'pill err'
+    $('#pill').textContent = '无 HTTP 响应'
+    resHtml(`<span style="color:var(--err)">${esc(b.errors?.[0] || '全部请求失败')}</span>`)
+    return
+  }
   pushStack(d)
-  respText = d.body
-  respHeaders = Object.entries(d.headers).map(([k, v]) => `${k}: ${v}`).join('\n')
-  $('#pill').className = 'pill ' + (d.status < 300 ? 'ok' : d.status < 400 ? 'warn' : 'err')
-  $('#pill').textContent = `${d.status} ${d.statusText || ''}`.trim() + (b.fail ? ` (${b.fail} 失败)` : '')
-  $('#meta').textContent = `${b.concurrency > 1 ? `并发 ${b.concurrency} · ` : ''}${b.times} 次 · 成功 ${b.ok}${b.fail ? ` / 失败 ${b.fail}` : ''} · avg ${b.avg}ms · P95 ${b.p95}ms · max ${b.max}ms · 墙钟 ${b.wall}ms`
-  if (b.errors?.length) toast(b.errors[0], true)
+  setResponse(d)
+  const failed = b.fail || sc['4xx'] || sc['5xx']
+  $('#pill').className = 'pill ' + (failed ? 'err' : d.status >= 300 ? 'warn' : 'ok')
+  $('#pill').textContent = `样本 ${d.status} ${d.statusText || ''}`.trim()
   showResp('body')
   pushHistory(d.status)
 }
@@ -864,11 +875,16 @@ $$('[data-rt]').forEach((b) => b.onclick = () => showResp(b.dataset.rt))
 $('#foldAll').onclick = () => $$('#respContent details').forEach((d) => { d.open = false })
 $('#unfoldAll').onclick = () => $$('#respContent details').forEach((d) => { d.open = true })
 $('#dl').onclick = () => {
-  if (!respText) return toast('还没有响应', true)
+  if (!respText || respPayload?.bodyEncoding === 'unavailable') return
+  const binary = respPayload?.bodyEncoding === 'base64'
+  const bytes = binary ? Uint8Array.from(atob(respPayload.bodyBase64), (ch) => ch.charCodeAt(0)) : respText
+  const extension = binary ? 'bin' : /\bjson\b/i.test(respPayload?.headers['content-type'] || '') ? 'json' : 'txt'
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([respText], { type: 'text/plain' }))
-  a.download = 'response-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '') + '.json'
+  const url = URL.createObjectURL(new Blob([bytes], { type: binary ? 'application/octet-stream' : 'text/plain' }))
+  a.href = url
+  a.download = 'response-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '') + '.' + extension
   a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 $('#copy').onclick = async () => {
   if (!respText) return
