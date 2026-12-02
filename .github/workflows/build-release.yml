@@ -59,9 +59,38 @@ jobs:
           cd desktop
           npx tauri build --bundles nsis
 
-      - name: 上传产物到 Release
+      - name: 验证 Windows 安装和启动
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem 'desktop/src-tauri/target/release/bundle/nsis/*.exe' -File | Select-Object -First 1
+          if (!$installer) { throw '未找到 Windows NSIS 安装包' }
+          $installDir = Join-Path $env:RUNNER_TEMP 'api-tool-smoke'
+          $install = Start-Process -FilePath $installer.FullName -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "安装失败: $($install.ExitCode)" }
+          $app = Start-Process -FilePath (Join-Path $installDir 'api-tool-desktop.exe') -PassThru
+          try {
+            for ($i = 0; $i -lt 40; $i++) {
+              if ($app.HasExited) { throw "应用未能启动: $($app.ExitCode)" }
+              $listener = Get-NetTCPConnection -OwningProcess $app.Id -State Listen -LocalAddress '127.0.0.1' -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($listener) {
+                $base = "http://127.0.0.1:$($listener.LocalPort)"
+                $state = Invoke-RestMethod -Uri "$base/api/state" -TimeoutSec 5
+                if ($null -eq $state.collections) { throw '应用未返回有效的本地状态' }
+                Write-Host 'Windows NSIS 安装及桌面服务启动通过'
+                exit 0
+              }
+              Start-Sleep -Seconds 1
+            }
+            throw '应用未在预期时间内启动本地服务'
+          } finally {
+            Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: 上传产物到 Release 草稿
         uses: softprops/action-gh-release@v2
         with:
+          draft: true
           tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           files: |
             desktop/src-tauri/target/release/bundle/dmg/*.dmg
