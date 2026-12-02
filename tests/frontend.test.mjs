@@ -110,3 +110,32 @@ test('截断的桌面响应不会误显示为完整大小或允许下载', () =>
   page.evalInPage(`finishBatch({ last: ${fixture}, times: 3, ok: 3, truncatedResponses: 2, statusClasses: { '2xx': 3 } })`)
   assert.match(page.evalInPage("$('#meta').textContent"), /超限停止 2/)
 })
+
+const exportFixture = `state.envs = { dev: { baseUrl: 'https://fixture.invalid', custom: 'fixture-env' } };
+  state.collections = [{ id: 'g', name: 'Sample', requests: [{ id: 'r', method: 'POST',
+    name: 'https://user:fixture-user@fixture.invalid/api?tag=fixture-a&tag=fixture-b#fixture-fragment',
+    url: 'https://user:fixture-user@fixture.invalid/api?tag=fixture-a&tag=fixture-b#fixture-fragment',
+    headers: { Authorization: 'Bearer {{custom}}', 'X-Private-Custom': 'fixture-header' },
+    bodyType: 'text', body: 'fixture-body' }] }]`
+
+test('默认分享导出清空请求数据，不改变本地数据', async () => {
+  const page = harness(async () => response({}))
+  page.evalInPage(`${exportFixture}; $('#expBtn').onclick()`)
+  const data = JSON.parse(await page.downloads[0].text())
+  const request = data.collections[0].requests[0]
+  assert.deepEqual(data.envs, { dev: { baseUrl: '', custom: '' } })
+  assert.equal(request.url, 'https://fixture.invalid/api?tag=&tag=')
+  assert.equal(request.name, request.url)
+  assert.deepEqual(request.headers, { Authorization: 'Bearer {{custom}}', 'X-Private-Custom': '' })
+  assert.equal(request.body, '')
+  assert.equal(page.evalInPage('state.collections[0].requests[0].body'), 'fixture-body')
+  assert.equal(page.evalInPage('state.envs.dev.custom'), 'fixture-env')
+})
+
+test('原样导出仍可保留环境变量和原始请求', async () => {
+  const page = harness(async () => response({}))
+  page.evalInPage(`${exportFixture}; exportCollection(true)`)
+  const data = JSON.parse(await page.downloads[0].text())
+  assert.equal(data.envs.dev.custom, 'fixture-env')
+  assert.equal(data.collections[0].requests[0].body, 'fixture-body')
+})

@@ -258,7 +258,7 @@
       <button data-tab="his">历史</button>
     </div>
     <div class="search"><input id="q" placeholder="搜索请求 / URL"></div>
-    <div class="sideops"><button class="iconbtn" id="impBtn">导入集合</button><button class="iconbtn" id="expBtn">导出</button><input type="file" id="file" accept=".json,application/json" hidden></div>
+    <div class="sideops"><button class="iconbtn" id="impBtn">导入集合</button><button class="iconbtn" id="expBtn" title="导出分享版（清除明文请求数据）">分享导出</button><button class="iconbtn" id="expOriginal" title="原样导出（包含未脱敏数据）">原样导出</button><input type="file" id="file" accept=".json,application/json" hidden></div>
     <div class="list" id="list"></div>
     <details class="envbox" id="envbox">
       <summary>变量 {{name}}</summary>
@@ -1031,13 +1031,36 @@ $('#respContent').addEventListener('click', async (e) => {
 })
 
 /* ---------------- 导入 / 导出 ---------------- */
-$('#expBtn').onclick = () => {
-  const blob = new Blob([JSON.stringify({ app: 'api-tool', exportedAt: new Date().toISOString(), envs: state.envs, collections: state.collections }, null, 2)], { type: 'application/json' })
+function shareExport() {
+  const envs = Object.fromEntries(Object.entries(state.envs || {}).map(([name, vars]) =>
+    [name, Object.fromEntries(Object.keys(vars || {}).map((key) => [key, '']))]))
+  const collections = state.collections.map(({ id, name, requests }) => ({ id, name, requests: requests.map((r) => {
+    const { base, params } = parseUrl(r.url)
+    const qs = new URLSearchParams(params.map(([key]) => [key, ''])).toString()
+    const url = base.replace(/^((?:https?:)?[\\/]{2,})[^/\\]*@/i, '$1') + (qs ? '?' + qs : '')
+    const headers = Object.fromEntries(Object.entries(r.headers || {}).map(([key, value]) =>
+      [key, /^(?:Bearer\s+)?\{\{\s*\w+\s*\}\}$/i.test(value) ? value : '']))
+    return { id: r.id, name: r.name === r.url ? url : r.name, method: r.method, url, headers, bodyType: r.bodyType, body: '' }
+  }) }))
+  return { envs, collections }
+}
+
+function exportCollection(original = false) {
+  const date = new Date().toISOString()
+  const data = original ? { envs: state.envs, collections: state.collections } : shareExport()
+  const blob = new Blob([JSON.stringify({ app: 'api-tool', exportedAt: date, ...data }, null, 2)], { type: 'application/json' })
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = 'api-tool-' + new Date().toISOString().slice(0, 10) + '.json'
-  a.click(); URL.revokeObjectURL(a.href)
-  toast('已导出集合与环境变量')
+  const href = URL.createObjectURL(blob)
+  a.href = href
+  a.download = `api-tool-${original ? 'original' : 'share'}-${date.slice(0, 10)}.json`
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(href), 1000)
+  toast(original ? '已原样导出：文件可能含明文凭证，请勿分享' : '已导出分享版：分享前请检查名称及 URL 主机和路径')
+}
+
+$('#expBtn').onclick = () => exportCollection()
+$('#expOriginal').onclick = async () => {
+  if (await ask('原样导出可能包含明文凭证，请勿分享。输入「确认」继续') === '确认') exportCollection(true)
 }
 
 // Postman v2.x collection → 本工具的分组结构
