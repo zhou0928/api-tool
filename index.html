@@ -710,7 +710,7 @@ function setResponse(d) {
   respText = d?.body || ''
   respHeaders = Object.entries(d?.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')
   $('#dl').disabled = !respText || d?.bodyEncoding === 'unavailable'
-  $('#dl').title = d?.bodyEncoding === 'unavailable' ? '二进制响应超过 8 MiB，不能下载' : '下载响应'
+  $('#dl').title = d?.truncated ? '响应读取已停止，不能下载' : d?.bodyEncoding === 'unavailable' ? '二进制响应超过 8 MiB，不能下载' : '下载响应'
 }
 
 function finishSingle(d) {
@@ -718,7 +718,7 @@ function finishSingle(d) {
   setResponse(d)
   $('#pill').className = 'pill ' + (d.status < 300 ? 'ok' : d.status < 400 ? 'warn' : 'err')
   $('#pill').textContent = `${d.status} ${d.statusText || ''}`.trim()
-  $('#meta').textContent = `${d.ms}ms · ${fmtSize(d.size)}`
+  $('#meta').textContent = `${d.ms}ms · ${d.truncated ? '响应超过 8 MiB' : fmtSize(d.size)}`
   showResp('body')
   pushHistory(d.status)
 }
@@ -728,6 +728,7 @@ function finishBatch(b) {
   const sc = b.statusClasses || {}
   const counts = Object.entries(sc).filter(([, count]) => count).map(([code, count]) => `${code === 'other' ? '其他响应' : code} ${count}`)
   if (b.fail) counts.push(`请求失败 ${b.fail}`)
+  if (b.truncatedResponses) counts.push(`超限停止 ${b.truncatedResponses}`)
   const timing = b.ok ? ` · avg ${b.avg}ms · P95 ${b.p95}ms · max ${b.max}ms` : ''
   $('#meta').textContent = [b.concurrency > 1 ? `并发 ${b.concurrency}` : '', `${b.times} 次`, ...counts].filter(Boolean).join(' · ') + timing + ` · 墙钟 ${b.wall}ms`
   if (!d) {
@@ -739,7 +740,7 @@ function finishBatch(b) {
   pushStack(d)
   setResponse(d)
   const failed = b.fail || sc['4xx'] || sc['5xx']
-  $('#pill').className = 'pill ' + (failed ? 'err' : d.status >= 300 ? 'warn' : 'ok')
+  $('#pill').className = 'pill ' + (failed ? 'err' : d.status >= 300 || b.truncatedResponses ? 'warn' : 'ok')
   $('#pill').textContent = `样本 ${d.status} ${d.statusText || ''}`.trim()
   showResp('body')
   pushHistory(d.status)

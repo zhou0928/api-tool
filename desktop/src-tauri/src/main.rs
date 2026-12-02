@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 const INDEX_HTML: &str = include_str!("../../../index.html");
 const SEED_DATA: &str = include_str!("../../../data.example.json");
-const MAX_DOWNLOAD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const SKIP: [&str; 7] = ["host", "content-length", "connection", "accept-encoding", "origin", "referer", "user-agent"];
 
 struct AppState {
@@ -163,6 +163,7 @@ struct BatchResponses {
     fail: usize,
     errors: Vec<String>,
     status_classes: [usize; 5],
+    truncated_responses: usize,
     last: Value,
 }
 
@@ -177,6 +178,9 @@ impl BatchResponses {
             let class = result["status"].as_u64().unwrap_or(0) / 100;
             self.status_classes[match class { 2..=5 => (class - 2) as usize, _ => 4 }] += 1;
             self.ms.push(result["ms"].as_u64().unwrap_or(0));
+            if result["truncated"] == true {
+                self.truncated_responses += 1;
+            }
             self.last = result;
         }
     }
@@ -242,6 +246,7 @@ async fn send_batch(st: Arc<AppState>, body: &Value) -> Value {
         "ok": ok,
         "fail": results.fail,
         "statusClasses": {"2xx": http2, "3xx": http3, "4xx": http4, "5xx": http5, "other": other},
+        "truncatedResponses": results.truncated_responses,
         "avg": avg,
         "min": min,
         "p95": p95,
@@ -309,7 +314,7 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
         st.cancels.lock().await.insert(id.clone(), token.clone());
     }
     let request = async {
-        let res = req.send().await?;
+        let mut res = req.send().await?;
         let status = res.status().as_u16();
         let status_text = res.status().canonical_reason().unwrap_or("").to_string();
         let final_url = res.url().to_string();
@@ -323,14 +328,26 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
         for (k, v) in res.headers() {
             headers.insert(k.to_string(), json!(v.to_str().unwrap_or("")));
         }
-        let bytes = res.bytes().await?;
+        let mut bytes = Vec::new();
+        let mut size = 0;
+        while let Some(chunk) = res.chunk().await? {
+            size += chunk.len();
+            if size > MAX_RESPONSE_BYTES {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        drop(res);
+        let truncated = size > MAX_RESPONSE_BYTES;
         let media = ct.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
         let subtype = media.split_once('/').map(|(_, sub)| sub).unwrap_or_default();
         let is_text = media.starts_with("text/")
             || matches!(subtype, "json" | "xml" | "javascript" | "x-javascript" | "html" | "csv")
             || subtype.ends_with("+json")
             || subtype.ends_with("+xml");
-        let body_s = if is_text || bytes.is_empty() {
+        let body_s = if truncated {
+            format!("响应体超过 {} MiB，已停止读取，无法下载完整内容。", MAX_RESPONSE_BYTES / (1024 * 1024))
+        } else if is_text || bytes.is_empty() {
             String::from_utf8_lossy(&bytes).to_string()
         } else {
             format!("[二进制 {} 字节，content-type: {ct}]", bytes.len())
@@ -340,17 +357,17 @@ async fn send_once(st: &AppState, body: &Value, ext: Option<CancellationToken>) 
             "statusText": status_text,
             "headers": headers,
             "body": body_s,
-            "size": bytes.len(),
+            "size": size,
             "ms": t0.elapsed().as_millis() as u64,
             "finalUrl": final_url,
         });
-        if !is_text && !bytes.is_empty() {
-            if bytes.len() <= MAX_DOWNLOAD_BYTES {
-                response["bodyEncoding"] = json!("base64");
-                response["bodyBase64"] = Value::String(STANDARD.encode(&bytes));
-            } else {
-                response["bodyEncoding"] = json!("unavailable");
-            }
+        if truncated {
+            // size 是已读字节数，不是总长度。
+            response["truncated"] = json!(true);
+            response["bodyEncoding"] = json!("unavailable");
+        } else if !is_text && !bytes.is_empty() {
+            response["bodyEncoding"] = json!("base64");
+            response["bodyBase64"] = Value::String(STANDARD.encode(&bytes));
         }
         Ok::<_, reqwest::Error>(response)
     };
@@ -461,6 +478,53 @@ mod tests {
         assert_eq!(batch["last"]["bodyBase64"], "AAF/gP8=");
         assert_eq!(single["bodyEncoding"], "base64");
         assert_eq!(single["bodyBase64"], "AAF/gP8=");
+    }
+
+    #[tokio::test]
+    async fn bounds_response_body_with_and_without_content_length() {
+        let app = Router::new().route("/exact", get(|| async {
+            ([(header::CONTENT_TYPE, "application/octet-stream")], vec![1u8; 8 * 1024 * 1024])
+        }));
+        let streaming = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream_url = format!("http://{}", streaming.local_addr().unwrap());
+        let stream_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                let (mut socket, _) = streaming.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut request = [0; 1024];
+                    socket.read(&mut request).await.unwrap();
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
+                    let chunk = [b'x'; 64 * 1024];
+                    for _ in 0..129 {
+                        socket.write_all(b"10000\r\n").await?;
+                        socket.write_all(&chunk).await?;
+                        socket.write_all(b"\r\n").await?;
+                    }
+                    // 不发送最后一帧，验证客户端会在超限时主动返回。
+                    socket.read(&mut request).await?;
+                    Ok::<_, std::io::Error>(())
+                });
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let upstream = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let st = Arc::new(AppState { cancels: Mutex::new(HashMap::new()), data_path: PathBuf::new(), state_write: Mutex::new(()) });
+        let exact = send_once(&st, &json!({"url": format!("{url}/exact"), "timeout": 3}), None).await;
+        let batch = send_batch(st, &json!({"url": stream_url, "timeout": 2, "times": 2, "concurrency": 2})).await;
+        upstream.abort();
+        stream_task.abort();
+        assert_eq!(exact["bodyEncoding"], "base64");
+        assert_eq!(STANDARD.decode(exact["bodyBase64"].as_str().unwrap()).unwrap().len(), 8 * 1024 * 1024);
+        assert_eq!(batch["statusClasses"]["2xx"], 2);
+        assert_eq!(batch["truncatedResponses"], 2);
+        let over = &batch["last"];
+        assert_eq!(over["status"], 200);
+        assert_eq!(over["headers"]["content-type"], "text/plain");
+        assert_eq!(over["truncated"], true);
+        assert_eq!(over["bodyEncoding"], "unavailable");
+        assert!(over.get("bodyBase64").is_none());
     }
 
     #[tokio::test]

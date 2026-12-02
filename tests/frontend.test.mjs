@@ -99,3 +99,14 @@ test('整批无响应仍在结果栏显示请求失败数', () => {
   page.evalInPage("finishBatch({ last: null, times: 3, ok: 0, fail: 3, statusClasses: {}, errors: ['连接失败'] })")
   assert.match(page.evalInPage("$('#meta').textContent"), /请求失败 3/)
 })
+
+test('截断的桌面响应不会误显示为完整大小或允许下载', () => {
+  const page = harness(async () => response({}))
+  const fixture = `{ status: 200, headers: {}, ms: 1, size: 8388609, body: '响应超过上限', truncated: true, bodyEncoding: 'unavailable' }`
+  page.evalInPage(`finishSingle(${fixture})`)
+  assert.match(page.evalInPage("$('#meta').textContent"), /响应超过 8 MiB/)
+  assert.match(page.evalInPage("$('#dl').title"), /响应读取已停止/)
+  assert.equal(page.evalInPage("$('#dl').disabled"), true)
+  page.evalInPage(`finishBatch({ last: ${fixture}, times: 3, ok: 3, truncatedResponses: 2, statusClasses: { '2xx': 3 } })`)
+  assert.match(page.evalInPage("$('#meta').textContent"), /超限停止 2/)
+})
