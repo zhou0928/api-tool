@@ -2,12 +2,13 @@
 // 本地接口调试工具：静态页 + 反向代理（解决 CORS）+ 状态持久化。零依赖。
 import { createServer } from 'node:http'
 import { readFile, writeFile, rename, unlink } from 'node:fs/promises'
-import { dirname, join, extname } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const DIR = dirname(fileURLToPath(import.meta.url))
-const DATA = join(DIR, process.argv.includes('--selftest') ? 'data.selftest.json' : 'data.json')
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8' }
+const SELFTEST = process.argv.includes('--selftest')
+const DATA = join(DIR, SELFTEST ? 'data.selftest.json' : 'data.json')
+const MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
 const SKIP_HEADERS = new Set(['host', 'content-length', 'connection', 'accept-encoding', 'origin', 'referer', 'user-agent'])
 
 const json = (res, code, obj) => {
@@ -39,19 +40,37 @@ function checkHeader(name, value) {
   }
 }
 
+const stateShapeOk = (s) => s && typeof s === 'object' && !Array.isArray(s) && ['collections', 'history'].every((k) => !(k in s) || Array.isArray(s[k]))
 const emptyState = () => ({ env: {}, envs: null, envActive: '', collections: [], history: [] })
 
 async function readState() {
-  try { return { ...emptyState(), ...JSON.parse(await readFile(DATA, 'utf8')) } }
-  catch { return emptyState() }
+  try {
+    const saved = JSON.parse(await readFile(DATA, 'utf8'))
+    if (!stateShapeOk(saved)) throw new Error('数据格式错误')
+    return { ...emptyState(), ...saved }
+  } catch (e) {
+    if (e.code === 'ENOENT') return emptyState()
+    throw e
+  }
 }
 
+let stateWrites = Promise.resolve()
 async function writeState(s) {
   const next = { env: s.env ?? {}, envs: s.envs ?? null, envActive: s.envActive ?? '', draft: s.draft ?? null, collections: s.collections ?? [], history: (s.history ?? []).slice(0, 200), savedAt: Date.now() }
-  const tmp = DATA + '.tmp'   // 原子写入：防崩溃/断电写坏 data.json
-  await writeFile(tmp, JSON.stringify(next, null, 2))
-  await rename(tmp, DATA)
-  return next
+  const write = stateWrites.then(async () => {
+    await readState()  // 数据已损坏或无法读取时，不覆盖原文件
+    const tmp = `${DATA}.${process.pid}.tmp`
+    try {
+      await writeFile(tmp, JSON.stringify(next, null, 2), { mode: 0o600 })
+      await rename(tmp, DATA)
+    } catch (e) {
+      await unlink(tmp).catch(() => {})
+      throw e
+    }
+    return next
+  })
+  stateWrites = write.catch(() => {})
+  return write
 }
 
 const inflight = new Map()   // id → AbortController，供前端「停止」按钮取消
@@ -67,14 +86,22 @@ async function send({ method = 'GET', url, headers = {}, body, timeout, id, extS
     checkHeader(k, v)
     h[k] = String(v)
   }
-  const t = Math.max(0.05, Number(timeout) || 30) * 1000   // 秒→毫秒；下限 50ms 是给自检用的
+  const t = Math.round(Math.min(600, Math.max(0.05, Number(timeout) || 30)) * 1000)
   const ac = new AbortController()
   if (id) inflight.set(String(id), ac)
   const t0 = Date.now()
-  let res
   try {
     const sig = extSignal ? AbortSignal.any([ac.signal, extSignal, AbortSignal.timeout(t)]) : AbortSignal.any([ac.signal, AbortSignal.timeout(t)])
-    res = await fetch(url, { method: m, headers: h, body: ['GET', 'HEAD'].includes(m) ? undefined : (body || undefined), redirect: 'follow', signal: sig })
+    const res = await fetch(url, { method: m, headers: h, body: ['GET', 'HEAD'].includes(m) ? undefined : (body || undefined), redirect: 'follow', signal: sig })
+    const buf = Buffer.from(await res.arrayBuffer())
+    const rh = {}
+    for (const [k, v] of res.headers) rh[k] = v
+    const media = (rh['content-type'] || '').split(';', 1)[0].trim().toLowerCase()
+    const isText = media.startsWith('text/') || /\/(?:json|xml|(?:x-)?javascript|html|csv)$|\+(?:json|xml)$/.test(media)
+    const bodyData = isText || !buf.length ? {} : buf.length <= MAX_DOWNLOAD_BYTES
+      ? { bodyEncoding: 'base64', bodyBase64: buf.toString('base64') }
+      : { bodyEncoding: 'unavailable' }
+    return { status: res.status, statusText: res.statusText, headers: rh, body: isText ? buf.toString('utf8') : buf.length ? `[二进制 ${buf.length} 字节，content-type: ${res.headers.get('content-type')}]` : '', size: buf.length, ms: Date.now() - t0, finalUrl: res.url, ...bodyData }
   } catch (e) {
     if (ac.signal.aborted || extSignal?.aborted) throw new Error('已取消')
     if (e.name === 'TimeoutError') throw new Error(`请求超过 ${t / 1000}s 没有响应，已中断。可在发送按钮左侧调整超时秒数`)
@@ -82,11 +109,6 @@ async function send({ method = 'GET', url, headers = {}, body, timeout, id, extS
   } finally {
     if (id) inflight.delete(String(id))
   }
-  const buf = Buffer.from(await res.arrayBuffer())
-  const rh = {}
-  for (const [k, v] of res.headers) rh[k] = v
-  const isText = /text|json|xml|javascript|html|csv/i.test(res.headers.get('content-type') || '')
-  return { status: res.status, statusText: res.statusText, headers: rh, body: isText ? buf.toString('utf8') : `[二进制 ${buf.length} 字节，content-type: ${res.headers.get('content-type')}]`, size: buf.length, ms: Date.now() - t0, finalUrl: res.url }
 }
 
 // 批量发送：在服务端扇出，绕开浏览器「同源最多 6 个并发连接」的限制
@@ -95,8 +117,9 @@ async function sendBatch({ times = 1, concurrency = 1, id = '', ...opts }) {
   const c = Math.max(1, Math.min(200, Number(concurrency) || 1))
   const ac = new AbortController()
   if (id) batches.set(String(id), ac)
-  const results = []
-  let next = 0
+  const ms = [], errors = []
+  const statusClasses = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, other: 0 }
+  let fail = 0, next = 0, last = null
   const t0 = Date.now()
   const worker = async () => {
     while (next < n) {
@@ -104,9 +127,14 @@ async function sendBatch({ times = 1, concurrency = 1, id = '', ...opts }) {
       if (ac.signal.aborted) return
       try {
         const r = await send({ ...opts, id: `${id}:${i}`, extSignal: ac.signal })
-        results.push({ ok: true, ms: r.ms, resp: r })
+        const statusClass = `${Math.floor(r.status / 100)}xx`
+        statusClasses[statusClass in statusClasses ? statusClass : 'other']++
+        ms.push(r.ms)
+        last = r
       } catch (e) {
-        results.push({ ok: false, error: String(e?.message || e) })
+        fail++
+        const error = String(e?.message || e)
+        if (errors.length < 3 && !errors.includes(error)) errors.push(error)
       }
     }
   }
@@ -115,18 +143,15 @@ async function sendBatch({ times = 1, concurrency = 1, id = '', ...opts }) {
   } finally {
     if (id) batches.delete(String(id))
   }
-  const ok = results.filter((r) => r.ok)
-  const fail = results.filter((r) => !r.ok)
-  const ms = ok.map((r) => r.ms).sort((a, b) => a - b)
+  ms.sort((a, b) => a - b)
   const pct = (q) => (ms.length ? ms[Math.min(ms.length - 1, Math.floor(ms.length * q))] : 0)
   return {
     aborted: ac.signal.aborted,
     times: n, concurrency: c, wall: Date.now() - t0,
-    ok: ok.length, fail: fail.length,
+    ok: ms.length, fail, statusClasses,
     avg: ms.length ? Math.round(ms.reduce((a, b) => a + b, 0) / ms.length) : 0,
     min: ms[0] || 0, p95: pct(0.95), max: ms.at(-1) || 0,
-    errors: [...new Set(fail.map((f) => f.error))].slice(0, 3),
-    last: ok.at(-1)?.resp || null,
+    errors, last,
   }
 }
 
@@ -134,13 +159,18 @@ const server = createServer(async (req, res) => {
   try {
     const u = new URL(req.url, 'http://127.0.0.1')
 
-    if (u.pathname.startsWith('/api/')) {
-      // 只允许本机访问：防浏览器里恶意网页把你的机器当内网跳板
-      const local = (s) => /^(https?:\/\/)?(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(String(s))
-      const origin = req.headers.origin
-      if (!local(req.headers.host) || (origin && !local(origin))) {
-        return json(res, 403, { error: '非法来源，仅允许本机访问' })
-      }
+    const port = server.address().port
+    const suffix = port === 80 ? '' : `:${port}`
+    const host = req.headers.host?.toLowerCase()
+    const origin = req.headers.origin
+    res.setHeader('cache-control', 'no-store')
+    res.setHeader('x-content-type-options', 'nosniff')
+    res.setHeader('x-frame-options', 'DENY')
+    if (![`127.0.0.1${suffix}`, `localhost${suffix}`].includes(host) || (origin !== undefined && origin !== `http://${host}`)) {
+      return json(res, 403, { error: '非法来源，仅允许同源访问' })
+    }
+    if (u.pathname.startsWith('/api/') && req.method === 'POST' && req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+      return json(res, 415, { error: '请求体须为 application/json' })
     }
 
     if (u.pathname === '/api/abort' && req.method === 'POST') {
@@ -149,8 +179,8 @@ const server = createServer(async (req, res) => {
       batches.get(String(id))?.abort()
       return json(res, 200, { ok: true })
     }
-    if (u.pathname === '/api/slow') { await new Promise((r) => setTimeout(r, 400)); return json(res, 200, { ok: 1 }) }   // 自检用慢路由
-    if (u.pathname === '/api/r302') { res.writeHead(302, { location: '/api/ping' }); return res.end() }   // 自检用重定向路由
+    if (SELFTEST && u.pathname === '/api/slow') { await new Promise((r) => setTimeout(r, 400)); return json(res, 200, { ok: 1 }) }   // 自检用慢路由
+    if (SELFTEST && u.pathname === '/api/r302') { res.writeHead(302, { location: '/api/ping' }); return res.end() }   // 自检用重定向路由
     if (u.pathname === '/api/batch' && req.method === 'POST') {
       try { return json(res, 200, await sendBatch(JSON.parse((await readBody(req)) || '{}'))) }
       catch (e) { return json(res, 200, { error: String(e?.message || e) }) }
@@ -160,16 +190,22 @@ const server = createServer(async (req, res) => {
       catch (e) { return json(res, 200, { error: String(e?.message || e) }) }
     }
     if (u.pathname === '/api/state') {
-      if (req.method === 'GET') return json(res, 200, await readState())
-      if (req.method === 'POST') return json(res, 200, await writeState(JSON.parse((await readBody(req)) || '{}')))
+      const input = req.method === 'POST' ? JSON.parse((await readBody(req)) || '{}') : undefined
+      if (req.method === 'POST' && !stateShapeOk(input)) return json(res, 400, { error: '状态数据格式不正确' })
+      try {
+        if (req.method === 'GET') return json(res, 200, await readState())
+        if (req.method === 'POST') return json(res, 200, await writeState(input))
+      } catch {
+        return json(res, 500, { error: '无法读写本地数据，请检查数据文件和权限' })
+      }
     }
-    if (u.pathname === '/api/ping') return json(res, 200, { pong: Date.now() })
+    if (SELFTEST && u.pathname === '/api/ping') return json(res, 200, { pong: Date.now() })
 
-    const rel = u.pathname === '/' ? '/index.html' : decodeURIComponent(u.pathname)
-    const file = join(DIR, rel)
-    if (!file.startsWith(DIR)) return json(res, 403, { error: 'forbidden' })
-    const buf = await readFile(file)
-    res.writeHead(200, { 'content-type': MIME[extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' })
+    if (req.method !== 'GET' || !['/', '/index.html'].includes(u.pathname)) {
+      return json(res, 404, { error: '未找到资源' })
+    }
+    const buf = await readFile(join(DIR, 'index.html'))
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
     res.end(buf)
   } catch (e) {
     json(res, 400, { error: String(e?.message || e) })
@@ -177,7 +213,7 @@ const server = createServer(async (req, res) => {
 })
 
 // ponytail: 自检覆盖代理往返 + 头校验 + 状态存取；改逻辑后跑 `node server.mjs --selftest`
-if (process.argv.includes('--selftest')) {
+if (SELFTEST) {
   const assert = (await import('node:assert/strict')).default
   await new Promise((ok) => server.listen(0, '127.0.0.1', ok))
   const base = `http://127.0.0.1:${server.address().port}`
@@ -222,7 +258,7 @@ if (process.argv.includes('--selftest')) {
 } else {
   const port = Number(process.env.PORT || 8799)
   server.listen(port, '127.0.0.1', () => {
-    console.log(`接口调试工具 → http://127.0.0.1:${port}`)
+    console.log(`接口调试工具 → http://127.0.0.1:${server.address().port}`)
     console.log(`数据文件: ${DATA}`)
   })
 }

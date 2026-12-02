@@ -258,7 +258,7 @@
       <button data-tab="his">历史</button>
     </div>
     <div class="search"><input id="q" placeholder="搜索请求 / URL"></div>
-    <div class="sideops"><button class="iconbtn" id="impBtn">导入集合</button><button class="iconbtn" id="expBtn">导出</button><input type="file" id="file" accept=".json,application/json" hidden></div>
+    <div class="sideops"><button class="iconbtn" id="impBtn">导入集合</button><button class="iconbtn" id="expBtn" title="导出分享版（清除明文请求数据）">分享导出</button><button class="iconbtn" id="expOriginal" title="原样导出（包含未脱敏数据）">原样导出</button><input type="file" id="file" accept=".json,application/json" hidden></div>
     <div class="list" id="list"></div>
     <details class="envbox" id="envbox">
       <summary>变量 {{name}}</summary>
@@ -322,7 +322,7 @@
         <button class="iconbtn" id="diffBtn" title="与本次会话更早的响应对比（内存态）">⇋</button>
         <button class="iconbtn" id="foldAll" title="折叠全部">折叠</button>
         <button class="iconbtn" id="unfoldAll" title="展开全部">展开</button>
-        <button class="iconbtn" id="dl" title="下载响应">↓</button>
+        <button class="iconbtn" id="dl" title="下载响应" disabled>↓</button>
         <button class="iconbtn" id="copy" title="复制响应">⧉</button>
       </div>
       <div class="resp-body" id="respBody"><div id="respContent"></div></div>
@@ -341,6 +341,7 @@ const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']
 
 let state = { env: {}, envs: null, envActive: '', draft: null, collections: [], history: [] }
 let respText = '', respHeaders = '', activeReq = null, sideTab = 'col', query = ''
+let respPayload = null
 let respStack = []   // 本次会话的最近响应（内存态，供响应 Diff 用）
 
 // 响应栈：只保留 ≤500KB 的 body 供 Diff 用，超大响应不占内存（30 条上限不变）
@@ -459,15 +460,24 @@ $('#pasteCurl').onclick = async () => {
   }
 }
 
-let saveTimer
-const persist = () => { clearTimeout(saveTimer); saveTimer = setTimeout(async () => {
-  state = await (await fetch('/api/state', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(state) })).json()
-}, 240) }
+let saveTimer, saving = Promise.resolve(), canPersist = false
+const persist = () => {
+  if (!canPersist) return
+  clearTimeout(saveTimer)
+  saveTimer = setTimeout(() => {
+    const body = JSON.stringify(state)
+    saving = saving.then(async () => {
+      const res = await fetch('/api/state', { method: 'POST', headers: { 'content-type': 'application/json' }, body })
+      if (!res.ok) throw new Error('写入失败')
+    }).catch(() => toast('保存失败，本次修改尚未写入本地文件', true))
+    return saving
+  }, 240)
+}
 
 /* ---------------- 键值编辑器 ---------------- */
-function kvEditor(el, obj, onChange) {
+function kvEditor(el, items, onChange) {
   el.innerHTML = ''
-  const entries = Object.entries(obj || {})
+  const entries = Array.isArray(items) ? items : Object.entries(items || {})
   const rows = entries.length ? entries : [['', '']]
   rows.forEach(([k, v]) => el.append(kvRow(el, k, v, onChange)))
   if (entries.length) el.append(kvRow(el, '', '', onChange, false))
@@ -481,13 +491,16 @@ function kvRow(el, k, v, onChange, removable = true) {
   const emit = () => {
     cb.parentElement.classList.toggle('off', !cb.checked)
     onChange(read())
-    if (ki.value && row === el.lastElementChild) el.append(kvRow(el, '', '', onChange, false))
+    if ((ki.value || vi.value) && row === el.lastElementChild) {
+      x.style.visibility = ''
+      el.append(kvRow(el, '', '', onChange, false))
+    }
   }
   const read = () => {
-    const out = {}
+    const out = []
     el.querySelectorAll('.row').forEach((r) => {
       const [c, a, b] = r.querySelectorAll('input')
-      if (a.value.trim() && c.checked) out[a.value.trim()] = b.value
+      if (c.checked && (a.value || b.value)) out.push([a.value, b.value])
     })
     return out
   }
@@ -499,37 +512,28 @@ function kvRow(el, k, v, onChange, removable = true) {
 
 /* ---------------- URL 与 Params 同步 ---------------- */
 function parseUrl(u) {
-  const m = String(u).match(/^([^?#]*)\?([^#]*)/)
-  if (!m) return { base: u, params: {} }
-  const params = {}
-  new URLSearchParams(m[2]).forEach((v, k) => { params[k] = v })
-  return { base: m[1], params }
+  const hashAt = u.indexOf('#')
+  const hash = hashAt < 0 ? '' : u.slice(hashAt)
+  const main = hashAt < 0 ? u : u.slice(0, hashAt)
+  const queryAt = main.indexOf('?')
+  const base = queryAt < 0 ? main : main.slice(0, queryAt)
+  const params = [...new URLSearchParams(queryAt < 0 ? '' : main.slice(queryAt + 1))]
+  return { base, params, hash }
 }
 
 function syncParamsFromUrl() {
   const { params } = parseUrl($('#url').value)
-  kvEditor($('#kvParams'), params, (obj) => {
-    const base = parseUrl($('#url').value).base
-    const qs = new URLSearchParams(obj).toString()
-    $("#url").value = qs ? base + '?' + qs : base
+  kvEditor($('#kvParams'), params, (pairs) => {
+    const { base, hash } = parseUrl($('#url').value)
+    const qs = new URLSearchParams(pairs).toString()
+    $('#url').value = base + (qs ? '?' + qs : '') + hash
     updateCounts()
   })
   updateCounts()
 }
 
-function applyParamsToUrl() {
-  const obj = {}
-  $('#kvParams').querySelectorAll('.row').forEach((r) => {
-    const [c, a, b] = r.querySelectorAll('input')
-    if (a.value.trim() && c.checked) obj[a.value.trim()] = b.value
-  })
-  const base = parseUrl($('#url').value).base
-  const qs = new URLSearchParams(obj).toString()
-  $('#url').value = qs ? base + '?' + qs : base
-}
-
 const updateCounts = () => {
-  const p = Object.keys(parseUrl($('#url').value).params).length
+  const p = parseUrl($('#url').value).params.length
   const h = readHeaders()
   $('#cntP').textContent = p
   $('#cntH').textContent = Object.keys(h).length
@@ -546,17 +550,17 @@ function renderSide() {
     list.innerHTML = groups.map((g) => `
       <div class="grp">
         <div class="gh"><span>▾</span><span class="nm">${esc(g.name)}</span>
-          <span class="tools"><button class="iconbtn" data-run="${g.id}" title="运行该分组全部请求（回归测试）">▶</button><button class="iconbtn" data-add="${g.id}" title="把当前请求存进该组">＋</button><button class="iconbtn" data-delg="${g.id}" title="删除分组">×</button></span>
+          <span class="tools"><button class="iconbtn" data-run="${esc(g.id)}" title="运行该分组全部请求（回归测试）">▶</button><button class="iconbtn" data-add="${esc(g.id)}" title="把当前请求存进该组">＋</button><button class="iconbtn" data-delg="${esc(g.id)}" title="删除分组">×</button></span>
         </div>
-        ${g.requests.map((r) => `<div class="req ${activeReq === r.id ? 'active' : ''}" data-req="${g.id}:${r.id}">
-          <span class="m ${r.method}">${r.method}</span><span class="nm" title="${esc(r.url)}">${esc(r.name || r.url)}</span>
-          <button class="iconbtn x" data-delr="${g.id}:${r.id}">×</button></div>`).join('')}
+        ${g.requests.map((r) => `<div class="req ${activeReq === r.id ? 'active' : ''}" data-req="${esc(g.id)}:${esc(r.id)}">
+          <span class="m ${esc(r.method)}">${esc(r.method)}</span><span class="nm" title="${esc(r.url)}">${esc(r.name || r.url)}</span>
+          <button class="iconbtn x" data-delr="${esc(g.id)}:${esc(r.id)}">×</button></div>`).join('')}
       </div>`).join('')
     return
   }
   const his = state.history.filter((h) => !q || h.url.toLowerCase().includes(q))
   list.innerHTML = his.length
-    ? `<div class="hisops"><span class="dim">共 ${his.length} 条</span><button class="iconbtn" id="clrHis" title="清空全部历史">清空</button></div>` + his.map((h) => `<div class="req" data-his="${h.id}"><span class="m ${h.method}">${h.method}</span><span class="nm" title="${esc(h.url)}">${esc(h.url.replace(/^https?:\/\//, ''))}</span><span class="pill ${h.status >= 400 || !h.status ? 'err' : 'ok'}" style="padding:1px 6px;font-size:10.5px">${h.status || 'ERR'}</span></div>`).join('')
+    ? `<div class="hisops"><span class="dim">共 ${his.length} 条</span><button class="iconbtn" id="clrHis" title="清空全部历史">清空</button></div>` + his.map((h) => `<div class="req" data-his="${esc(h.id)}"><span class="m ${esc(h.method)}">${esc(h.method)}</span><span class="nm" title="${esc(h.url)}">${esc(h.url.replace(/^https?:\/\//, ''))}</span><span class="pill ${h.status >= 400 || !h.status ? 'err' : 'ok'}" style="padding:1px 6px;font-size:10.5px">${esc(h.status || 'ERR')}</span></div>`).join('')
     : '<div class="empty">还没有请求记录。</div>'
 }
 
@@ -643,6 +647,7 @@ function markBad(name) {
 /* ---------------- 发送 ---------------- */
 let pendingAbort = null, pendingId = null
 let qTimer            // 搜索防抖定时器
+const requestTimeout = () => Math.min(600, Math.max(1, Number($('#timeout').value) || 30))
 async function send() {
   if (pendingAbort) {   // 发送中再点 = 停止（批量任务整批中断）
     pendingAbort.abort()
@@ -667,13 +672,14 @@ async function send() {
 
   const times = Math.max(1, Math.min(1000, Math.round(Number($('#times').value)) || 1))
   const conc = Math.max(1, Math.min(200, Math.round(Number($('#conc').value)) || 1))
-  const timeout = Math.max(1, Number($('#timeout').value) || 30) * 1000
+  const timeout = requestTimeout()
   pendingId = uid(); pendingAbort = new AbortController()
   const setStop = (on) => { $('#send').textContent = on ? '停止' : '发送'; $('#send').classList.toggle('stop', on) }
   setStop(true)
   $('#pill').className = 'pill'
   $('#pill').innerHTML = '<span class="spinner"></span>'
   $('#meta').textContent = ''
+  setResponse(null)
   try {
     // 并发扇出交给服务端：浏览器对同源最多 6 个连接，前端 worker 池压不上去
     const post = (path, payload) => fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: pendingAbort.signal, body: JSON.stringify(payload) }).then((r) => r.json())
@@ -685,7 +691,6 @@ async function send() {
       const b = await post('/api/batch', { ...req, url, headers, body, timeout, times, concurrency: conc, id: pendingId })
       if (b.error) throw new Error(b.error)
       if (b.aborted) throw Object.assign(new Error('已取消'), { name: 'AbortError' })
-      if (!b.last) throw new Error(b.errors?.[0] || '全部请求失败')
       finishBatch(b)
     }
   } catch (e) {
@@ -700,26 +705,43 @@ async function send() {
   }
 }
 
+function setResponse(d) {
+  respPayload = d
+  respText = d?.body || ''
+  respHeaders = Object.entries(d?.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')
+  $('#dl').disabled = !respText || d?.bodyEncoding === 'unavailable'
+  $('#dl').title = d?.truncated ? '响应读取已停止，不能下载' : d?.bodyEncoding === 'unavailable' ? '二进制响应超过 8 MiB，不能下载' : '下载响应'
+}
+
 function finishSingle(d) {
   pushStack(d)
-  respText = d.body
-  respHeaders = Object.entries(d.headers).map(([k, v]) => `${k}: ${v}`).join('\n')
+  setResponse(d)
   $('#pill').className = 'pill ' + (d.status < 300 ? 'ok' : d.status < 400 ? 'warn' : 'err')
   $('#pill').textContent = `${d.status} ${d.statusText || ''}`.trim()
-  $('#meta').textContent = `${d.ms}ms · ${fmtSize(d.size)}`
+  $('#meta').textContent = `${d.ms}ms · ${d.truncated ? '响应超过 8 MiB' : fmtSize(d.size)}`
   showResp('body')
   pushHistory(d.status)
 }
 
 function finishBatch(b) {
   const d = b.last
+  const sc = b.statusClasses || {}
+  const counts = Object.entries(sc).filter(([, count]) => count).map(([code, count]) => `${code === 'other' ? '其他响应' : code} ${count}`)
+  if (b.fail) counts.push(`请求失败 ${b.fail}`)
+  if (b.truncatedResponses) counts.push(`超限停止 ${b.truncatedResponses}`)
+  const timing = b.ok ? ` · avg ${b.avg}ms · P95 ${b.p95}ms · max ${b.max}ms` : ''
+  $('#meta').textContent = [b.concurrency > 1 ? `并发 ${b.concurrency}` : '', `${b.times} 次`, ...counts].filter(Boolean).join(' · ') + timing + ` · 墙钟 ${b.wall}ms`
+  if (!d) {
+    $('#pill').className = 'pill err'
+    $('#pill').textContent = '无 HTTP 响应'
+    resHtml(`<span style="color:var(--err)">${esc(b.errors?.[0] || '全部请求失败')}</span>`)
+    return
+  }
   pushStack(d)
-  respText = d.body
-  respHeaders = Object.entries(d.headers).map(([k, v]) => `${k}: ${v}`).join('\n')
-  $('#pill').className = 'pill ' + (d.status < 300 ? 'ok' : d.status < 400 ? 'warn' : 'err')
-  $('#pill').textContent = `${d.status} ${d.statusText || ''}`.trim() + (b.fail ? ` (${b.fail} 失败)` : '')
-  $('#meta').textContent = `${b.concurrency > 1 ? `并发 ${b.concurrency} · ` : ''}${b.times} 次 · 成功 ${b.ok}${b.fail ? ` / 失败 ${b.fail}` : ''} · avg ${b.avg}ms · P95 ${b.p95}ms · max ${b.max}ms · 墙钟 ${b.wall}ms`
-  if (b.errors?.length) toast(b.errors[0], true)
+  setResponse(d)
+  const failed = b.fail || sc['4xx'] || sc['5xx']
+  $('#pill').className = 'pill ' + (failed ? 'err' : d.status >= 300 || b.truncatedResponses ? 'warn' : 'ok')
+  $('#pill').textContent = `样本 ${d.status} ${d.statusText || ''}`.trim()
   showResp('body')
   pushHistory(d.status)
 }
@@ -854,11 +876,16 @@ $$('[data-rt]').forEach((b) => b.onclick = () => showResp(b.dataset.rt))
 $('#foldAll').onclick = () => $$('#respContent details').forEach((d) => { d.open = false })
 $('#unfoldAll').onclick = () => $$('#respContent details').forEach((d) => { d.open = true })
 $('#dl').onclick = () => {
-  if (!respText) return toast('还没有响应', true)
+  if (!respText || respPayload?.bodyEncoding === 'unavailable') return
+  const binary = respPayload?.bodyEncoding === 'base64'
+  const bytes = binary ? Uint8Array.from(atob(respPayload.bodyBase64), (ch) => ch.charCodeAt(0)) : respText
+  const extension = binary ? 'bin' : /\bjson\b/i.test(respPayload?.headers['content-type'] || '') ? 'json' : 'txt'
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(new Blob([respText], { type: 'text/plain' }))
-  a.download = 'response-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '') + '.json'
+  const url = URL.createObjectURL(new Blob([bytes], { type: binary ? 'application/octet-stream' : 'text/plain' }))
+  a.href = url
+  a.download = 'response-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '') + '.' + extension
   a.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 $('#copy').onclick = async () => {
   if (!respText) return
@@ -941,7 +968,7 @@ $('#list').onclick = async (e) => {
 async function runGroup(g) {
   if (!g.requests.length) return toast('该分组没有请求', true)
   if (pendingAbort) return toast('有请求正在运行，先停止它', true)
-  const timeout = Math.max(1, Number($('#timeout').value) || 30) * 1000
+  const timeout = requestTimeout()
   pendingId = uid(); pendingAbort = new AbortController()
   const setStop = (on) => { $('#send').textContent = on ? '停止' : '发送'; $('#send').classList.toggle('stop', on) }
   setStop(true)
@@ -1004,16 +1031,57 @@ $('#respContent').addEventListener('click', async (e) => {
 })
 
 /* ---------------- 导入 / 导出 ---------------- */
-$('#expBtn').onclick = () => {
-  const blob = new Blob([JSON.stringify({ app: 'api-tool', exportedAt: new Date().toISOString(), envs: state.envs, collections: state.collections }, null, 2)], { type: 'application/json' })
+function shareExport() {
+  const envs = Object.fromEntries(Object.entries(state.envs || {}).map(([name, vars]) =>
+    [name, Object.fromEntries(Object.keys(vars || {}).map((key) => [key, '']))]))
+  const collections = state.collections.map(({ id, name, requests }) => ({ id, name, requests: requests.map((r) => {
+    const { base, params } = parseUrl(r.url)
+    const qs = new URLSearchParams(params.map(([key]) => [key, ''])).toString()
+    const url = base.replace(/^((?:https?:)?[\\/]{2,})[^/\\]*@/i, '$1') + (qs ? '?' + qs : '')
+    const headers = Object.fromEntries(Object.entries(r.headers || {}).map(([key, value]) =>
+      [key, /^(?:Bearer\s+)?\{\{\s*\w+\s*\}\}$/i.test(value) ? value : '']))
+    return { id: r.id, name: r.name === r.url ? url : r.name, method: r.method, url, headers, bodyType: r.bodyType, body: '' }
+  }) }))
+  return { envs, collections }
+}
+
+function exportCollection(original = false) {
+  const date = new Date().toISOString()
+  const data = original ? { envs: state.envs, collections: state.collections } : shareExport()
+  const blob = new Blob([JSON.stringify({ app: 'api-tool', exportedAt: date, ...data }, null, 2)], { type: 'application/json' })
   const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = 'api-tool-' + new Date().toISOString().slice(0, 10) + '.json'
-  a.click(); URL.revokeObjectURL(a.href)
-  toast('已导出集合与环境变量')
+  const href = URL.createObjectURL(blob)
+  a.href = href
+  a.download = `api-tool-${original ? 'original' : 'share'}-${date.slice(0, 10)}.json`
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(href), 1000)
+  toast(original ? '已原样导出：文件可能含明文凭证，请勿分享' : '已导出分享版：分享前请检查名称及 URL 主机和路径')
+}
+
+$('#expBtn').onclick = () => exportCollection()
+$('#expOriginal').onclick = async () => {
+  if (await ask('原样导出可能包含明文凭证，请勿分享。输入「确认」继续') === '确认') exportCollection(true)
 }
 
 // Postman v2.x collection → 本工具的分组结构
+const normalizeImport = (groups) => {
+  if (!Array.isArray(groups)) throw new Error('集合必须是数组')
+  return groups.map((g) => {
+    if (!g || !Array.isArray(g.requests)) throw new Error('分组缺少请求列表')
+    const requests = g.requests.map((r) => {
+      if (!r || typeof r.url !== 'string' || !r.url.trim()) throw new Error('请求缺少 URL')
+      const method = typeof r.method === 'string' ? r.method.toUpperCase() : r.method == null ? 'GET' : ''
+      if (!METHODS.includes(method)) throw new Error('请求方法不受支持')
+      const headers = r.headers ?? {}
+      if (typeof headers !== 'object' || Array.isArray(headers) || Object.values(headers).some((v) => typeof v !== 'string')) throw new Error('请求头必须是文本键值对')
+      const bodyType = r.bodyType ?? 'json'
+      if (!['none', 'json', 'form', 'text'].includes(bodyType) || (r.body != null && typeof r.body !== 'string')) throw new Error('请求体格式无效')
+      return { id: uid(), name: typeof r.name === 'string' && r.name ? r.name : r.url, method, url: r.url, headers, bodyType, body: r.body ?? '' }
+    })
+    return { id: uid(), name: typeof g.name === 'string' && g.name ? g.name : '导入', requests }
+  })
+}
+
 const fromPostman = (col) => {
   const groups = []
   const walk = (items, name) => {
@@ -1028,12 +1096,12 @@ const fromPostman = (col) => {
       for (const h of r.header || []) if (h.key) headers[h.key] = h.value ?? ''
       const mode = r.body?.mode
       reqs.push({
-        id: uid(), name: it.name || url, method: (r.method || 'GET').toUpperCase(), url, headers,
+        name: it.name || url, method: r.method ?? 'GET', url, headers,
         bodyType: mode === 'raw' ? (r.body?.options?.raw?.language === 'json' ? 'json' : 'text') : mode === 'urlencoded' ? 'form' : 'none',
         body: mode === 'raw' ? (r.body.raw || '') : mode === 'urlencoded' ? (r.body.urlencoded || []).map((kv) => `${kv.key}=${kv.value ?? ''}`).join('&') : '',
       })
     }
-    if (reqs.length) groups.push({ id: uid(), name: name || '导入', requests: reqs })
+    if (reqs.length) groups.push({ name: name || '导入', requests: reqs })
   }
   walk(col.item || [], col.info?.name)
   return groups
@@ -1044,15 +1112,16 @@ $('#file').onchange = async (e) => {
   const f = e.target.files[0]
   e.target.value = ''
   if (!f) return
+  if (f.size > 10 * 1024 * 1024) return toast('集合文件超过 10 MB', true)
   try {
     const data = JSON.parse(await f.text())
-    let groups = data.info?.schema?.includes('postman') ? fromPostman(data) : (Array.isArray(data) ? data : (data.collections || []))
-    groups = groups.filter((g) => g && Array.isArray(g.requests)).map((g) => ({ id: uid(), name: g.name || '导入', requests: g.requests.map((r) => ({ ...r, id: uid() })) }))
+    const raw = typeof data?.info?.schema === 'string' && data.info.schema.includes('postman') ? fromPostman(data) : (Array.isArray(data) ? data : data?.collections)
+    const groups = normalizeImport(raw)
     if (!groups.length) return toast('没解析出集合，检查文件格式', true)
     state.collections.push(...groups)
     renderSide(); persist()
     toast(`已导入 ${groups.length} 个分组、共 ${groups.reduce((n, g) => n + g.requests.length, 0)} 个请求`)
-  } catch { toast('JSON 解析失败', true) }
+  } catch (err) { toast('导入失败：' + (err.name === 'SyntaxError' ? '不是合法 JSON' : err.message), true) }
 }
 
 /* ---------------- 快捷 Header ---------------- */
@@ -1178,7 +1247,7 @@ $('#diffBtn').onclick = () => {
   if (!items.length) return toast('本次会话只有一条响应，再发一次才能对比', true)
   const mask = document.createElement('div')
   mask.className = 'modal-mask'
-  mask.innerHTML = `<div class="modal" style="width:520px"><h3>与哪条响应对比？</h3><div class="difflist">${items.map((it, i) => `<button class="diffitem" data-i="${i}"><b>${it.status}</b>　${esc(it.url.replace(/^https?:\/\//, '').slice(0, 64))}<span class="dim">　${new Date(it.at).toLocaleTimeString()}</span></button>`).join('')}</div><div class="acts"><button class="btn" data-x>取消</button></div></div>`
+  mask.innerHTML = `<div class="modal" style="width:520px"><h3>与哪条响应对比？</h3><div class="difflist">${items.map((it, i) => `<button class="diffitem" data-i="${i}"><b>${esc(it.status)}</b>　${esc(it.url.replace(/^https?:\/\//, '').slice(0, 64))}<span class="dim">　${new Date(it.at).toLocaleTimeString()}</span></button>`).join('')}</div><div class="acts"><button class="btn" data-x>取消</button></div></div>`
   document.body.append(mask)
   mask.querySelector('[data-x]').onclick = () => mask.remove()
   mask.onclick = (e) => { if (e.target === mask) mask.remove() }
@@ -1199,7 +1268,15 @@ $('#diffBtn').onclick = () => {
   $('#method').innerHTML = METHODS.map((m) => `<option>${m}</option>`).join('')
   paintMethod()
 
-  try { state = await (await fetch('/api/state')).json() } catch { toast('读取本地数据失败', true) }
+  let loaded = false
+  try {
+    const res = await fetch('/api/state')
+    if (!res.ok) throw new Error('读取失败')
+    const saved = await res.json()
+    if (!Array.isArray(saved.collections) || !Array.isArray(saved.history)) throw new Error('数据格式错误')
+    state = saved
+    loaded = true
+  } catch { toast('读取本地数据失败，已暂停自动保存；请检查数据文件后刷新', true) }
   // 旧数据迁移：单套 env → 多环境
   if (!state.envs || !Object.keys(state.envs).length) {
     state.envs = { '默认': state.env && Object.keys(state.env).length ? state.env : { baseUrl: 'http://localhost:8080', token: '' } }
@@ -1214,6 +1291,7 @@ $('#diffBtn').onclick = () => {
     kvEditor($('#kvHeaders'), { Authorization: 'Bearer {{token}}' }, updateCounts)
     syncParamsFromUrl()
   }
+  canPersist = loaded
 })()
 </script>
 </body>
